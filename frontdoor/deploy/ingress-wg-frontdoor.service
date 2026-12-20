@@ -1,0 +1,22 @@
+[Unit]
+Description=Ingress WireGuard Frontdoor edge container
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'test -f /etc/frontdoor/env || { echo "missing /etc/frontdoor/env"; exit 1; }'
+ExecStart=/usr/local/bin/ingress-wg-frontdoor \
+  --watch \
+  --addr=:8080 \
+  --mesh-cidrs=10.88.0.0/24 \
+  --peer-verification=cidr \
+  --heartbeat-interval=30s
+Restart=always
+RestartSec=5
+# The edge needs cluster API access for heartbeats and config sync.
+# KUBECONFIG points at a kubeconfig with the frontdoor-edge SA token.
+Environment="KUBECONFIG=/etc/frontdoor/kubeconfig"
+
+[Install]
+WantedBy=multi-user.target

@@ -66,12 +66,19 @@ run-controller:
 .PHONY: run-frontdoor
 run-frontdoor:
 	$(GO) run ./cmd/ingress-wg-frontdoor \
-		-domain acme.quadra.dev \
+		-domain acme.quadra.iq \
 		-brand-name Acme \
 		-caption "Welcome to the Acme control plane" \
 		-color "#0f766e" \
-		-redirect-url https://console.acme.internal \
+		-redirect-url https://quadra.lan \
 		-mesh-cidrs 10.0.0.0/8
+
+## run-frontdoor-watch runs the edge locally in cluster watch mode
+## (serves whatever Frontdoor CRs exist; heartbeats every 5s).
+.PHONY: run-frontdoor-watch
+run-frontdoor-watch:
+	$(GO) run ./cmd/ingress-wg-frontdoor --watch \
+		-mesh-cidrs 127.0.0.1/32 -heartbeat-interval 5s
 
 .PHONY: clean
 clean:

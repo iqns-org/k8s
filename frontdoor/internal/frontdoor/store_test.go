@@ -1,6 +1,7 @@
 package frontdoor
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,7 +10,7 @@ import (
 
 func testStore(t *testing.T) *Store {
 	t.Helper()
-	return NewStore(nil, nil)
+	return NewStore(StoreOptions{})
 }
 
 func seedStore(t *testing.T, s *Store, key, domain, brand string) {
@@ -111,6 +112,88 @@ func TestStoreHealthzAlwaysAvailable(t *testing.T) {
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Errorf("healthz status = %d, want 200", rec.Code)
+	}
+}
+
+func TestStoreOwnerByDomain(t *testing.T) {
+	s := testStore(t)
+	seedStore(t, s, "quadra/mesh-gateway", "arrakis.quadra.cafe", "Quadra Mesh")
+	seedStore(t, s, "edge/portal", "portal.quadra.cafe", "Portal")
+
+	// Case- and port-insensitive lookup.
+	key, ok := s.OwnerByDomain("ARRAKIS.quadra.cafe:8443")
+	if !ok || key != "quadra/mesh-gateway" {
+		t.Errorf("OwnerByDomain = (%q, %v), want (quadra/mesh-gateway, true)", key, ok)
+	}
+	if _, ok := s.OwnerByDomain("nowhere.example"); ok {
+		t.Error("unexpected match for unknown domain")
+	}
+
+	s.Remove("quadra/mesh-gateway")
+	if _, ok := s.OwnerByDomain("arrakis.quadra.cafe"); ok {
+		t.Error("owner mapping survived removal")
+	}
+	if _, ok := s.OwnerByDomain("portal.quadra.cafe"); !ok {
+		t.Error("unrelated owner lost")
+	}
+}
+
+func TestStoreDelegatesOperationalRoutes(t *testing.T) {
+	s := testStore(t)
+	seedStore(t, s, "quadra/mesh-gateway", "arrakis.quadra.cafe", "Quadra Mesh")
+
+	// /heartbeat must reach the matched server's route table in store mode.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://arrakis.quadra.cafe/heartbeat", nil)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("heartbeat via store = %d, want 200", rec.Code)
+	}
+
+	// Unknown host still 404s even on operational paths.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://nowhere.example/heartbeat", nil)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("unknown-host heartbeat = %d, want 404", rec.Code)
+	}
+}
+
+func TestStoreInjectsPolicyIntoServers(t *testing.T) {
+	// Regression: NewStore once dropped everything but Logger, so policy
+	// knobs (membership CIDRs, speed-test gating) never reached servers.
+	trustedNetwork := &net.IPNet{IP: net.IPv4(192, 0, 2, 0), Mask: net.CIDRMask(24, 32)}
+	s := NewStore(StoreOptions{
+		TrustedCIDRs:    []*net.IPNet{trustedNetwork},
+		SpeedtestPublic: false,
+		Logger:          nil,
+	})
+	seedStore(t, s, "quadra/mesh-gateway", "arrakis.quadra.cafe", "Quadra Mesh")
+
+	srv, ok := s.Get("arrakis.quadra.cafe")
+	if !ok {
+		t.Fatal("domain not routed")
+	}
+	if len(srv.cfg.TrustedCIDRs) != 1 {
+		t.Errorf("server TrustedCIDRs = %v, want the store's policy injected", srv.cfg.TrustedCIDRs)
+	}
+
+	// A client inside the trusted CIDR reaches the speed-test gate.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://arrakis.quadra.cafe/speedtest/ping", nil)
+	req.RemoteAddr = "192.0.2.55:40000"
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("trusted-client ping via store = %d, want 200", rec.Code)
+	}
+
+	// An outsider stays gated.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://arrakis.quadra.cafe/speedtest/ping", nil)
+	req.RemoteAddr = "203.0.113.9:40000"
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("outsider ping via store = %d, want 403", rec.Code)
 	}
 }
 

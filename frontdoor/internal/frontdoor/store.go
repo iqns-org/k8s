@@ -9,43 +9,56 @@ import (
 	"sync"
 )
 
+// StoreOptions configures a Store at construction time.
+type StoreOptions struct {
+	// TrustedCIDRs is the interim mesh-membership signal shared by all
+	// served frontdoors.
+	TrustedCIDRs []*net.IPNet
+	// SpeedtestPublic opens the speed-test suite to non-mesh clients.
+	SpeedtestPublic bool
+	// SpeedtestMaxUploadBytes caps upload bodies (0 => package default).
+	SpeedtestMaxUploadBytes int64
+	// Logger for server construction failures.
+	Logger *slog.Logger
+}
+
 // Store keeps one Server per live Frontdoor, keyed by domain, refreshed from
 // cluster events by the edge binary's config-sync loop. Exact-domain matches
 // win; wildcard domains (*.example.com) act as suffix fallbacks (longest
 // match wins).
 //
 // The store is Kubernetes-agnostic: callers map CRs to Config values and call
-// Apply/Remove. Membership policy (TrustedCIDRs) is owned by the store and
-// injected into every server it builds, so interim CIDR fallback stays
-// consistent across frontdoors until WireGuard peer identity lands.
+// Apply/Remove. Policy knobs (membership CIDRs, speed-test gating) are owned
+// by the store and injected into every server it builds, so they stay
+// consistent across frontdoors.
 type Store struct {
 	mu          sync.RWMutex
 	byDomain    map[string]*Server // lower-cased domain -> server
 	ownerDomain map[string]string  // "namespace/name" -> lower-cased domain
-	trusted     []*net.IPNet
-	logger      *slog.Logger
+	opts        StoreOptions
 }
 
-// NewStore builds an empty store. trusted is the interim mesh-membership
-// signal shared by all served frontdoors.
-func NewStore(trusted []*net.IPNet, logger *slog.Logger) *Store {
-	if logger == nil {
-		logger = slog.Default()
+// NewStore builds a store from options.
+func NewStore(opts StoreOptions) *Store {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
 	}
 	return &Store{
 		byDomain:    map[string]*Server{},
 		ownerDomain: map[string]string{},
-		trusted:     trusted,
-		logger:      logger,
+		opts:        opts,
 	}
 }
 
 // Apply installs (or replaces) the server for a frontdoor. ownerKey is the
 // stable "namespace/name" identifier used for later removal; domain drives
-// routing. Config.TrustedCIDRs is overridden by the store's policy.
+// routing. Policy knobs from the store override anything in cfg.
 func (s *Store) Apply(ownerKey, domain string, cfg Config) error {
-	cfg.TrustedCIDRs = s.trusted
-	srv, err := NewServer(cfg, s.logger)
+	cfg.TrustedCIDRs = s.opts.TrustedCIDRs
+	cfg.SpeedtestPublic = s.opts.SpeedtestPublic
+	cfg.SpeedtestMaxUploadBytes = s.opts.SpeedtestMaxUploadBytes
+
+	srv, err := NewServer(cfg, s.opts.Logger)
 	if err != nil {
 		return fmt.Errorf("building server for %s: %w", ownerKey, err)
 	}
@@ -73,7 +86,8 @@ func (s *Store) Remove(ownerKey string) {
 	}
 }
 
-// Domains returns the currently served domains (diagnostics/logging).
+// Domains returns the currently served domains (diagnostics/logging and the
+// heartbeat reporter's work list).
 func (s *Store) Domains() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -82,6 +96,19 @@ func (s *Store) Domains() []string {
 		out = append(out, dom)
 	}
 	return out
+}
+
+// OwnerByDomain returns the "namespace/name" owner key for a served domain.
+func (s *Store) OwnerByDomain(domain string) (string, bool) {
+	dom := NormalizeHost(domain)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for key, d := range s.ownerDomain {
+		if d == dom {
+			return key, true
+		}
+	}
+	return "", false
 }
 
 // Get resolves the server for an HTTP Host header value.
@@ -117,20 +144,20 @@ func NormalizeHost(host string) string {
 	return strings.ToLower(strings.TrimSpace(host))
 }
 
-// Handler routes requests to the right frontdoor server by Host header.
-// Unknown hosts get 404; /healthz is always available for probes.
+// Handler routes requests by Host header to the matched frontdoor's full
+// route table (home pages, /heartbeat, /speedtest…). Unknown hosts get 404;
+// /healthz is served globally for probes without a domain.
 func (s *Store) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		srv, ok := s.Get(r.Host)
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		srv.handleHome(w, r)
+		srv.Handler().ServeHTTP(w, r)
 	})
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	return mux
 }

@@ -74,6 +74,27 @@ Optional controller policy flags:
 Then browse `http://localhost:8080` (locked page) or add yourself to the mesh
 CIDR list via `-mesh-cidrs` to see the unlocked experience.
 
+## Observability
+
+- **Uplink heartbeat** (edge → cluster): in `--watch` mode the edge stamps
+  `status.heartbeat` on each served Frontdoor — check-in time, measured API
+  RTT, agent version — every `-heartbeat-interval` (default 30s). Visible
+  via the Heartbeat column of `kubectl get fd`. Needs the scoped RBAC in
+  `config/rbac/edge-agent.yaml` applied for the edge's identity.
+- **Downlink probe** (cluster → edge): the controller polls each active
+  frontdoor's `/heartbeat` endpoint (`--probe-interval`, default 30s;
+  `--probe-port`, `--probe-timeout`) and records RTT + consecutive failures
+  in `status.probe`. Failures don't flip Ready yet (tuning decision).
+- **Speed test** (client ↔ gateway): gated suite at `/speedtest` —
+  branded page plus `ping`, `download?bytes=N`, `upload` JSON endpoints.
+  In-mesh clients only unless `-speedtest-public`.
+
+```sh
+make run-frontdoor-watch   # local edge in cluster mode (demo CIDRs, 5s heartbeats)
+curl -H "Host: arrakis.quadra.cafe" http://127.0.0.1:8080/speedtest/ping
+kubectl get fd -n quadra   # DOMAIN PHASE ADDRESS HEARTBEAT AGE
+```
+
 ## Conventions
 
 - **Module path**: `quadra.iq/k8s/frontdoor` (per repo path convention).

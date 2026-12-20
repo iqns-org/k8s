@@ -1,9 +1,10 @@
 # Architecture: WireGuard ingress control plane
 
-Status: draft v2 — DNS lifecycle and gateway lifecycle policy (power
-schedules, soft/hard disposal) implemented and verified live against
-DigitalOcean; edge cluster-watch mode implemented. WireGuard peer
-provisioning and membership verification are still ahead.
+Status: draft v3 — DNS lifecycle, gateway lifecycle policy (power schedules,
+soft/hard disposal), and bidirectional observability (heartbeat/probe/
+speed-test) implemented and verified live against DigitalOcean + the k3s
+cluster. WireGuard peer provisioning and membership verification are still
+ahead.
 
 ## 1. Goal
 
@@ -102,14 +103,14 @@ Per-Frontdoor reconcile (implemented for the DNS lifecycle):
    retry; healthy reconciles requeue every 5 min for drift correction.
 
 Still ahead: WireGuard peer provisioning (mesh keys/config publication) and
-edge config delivery hardening (§6).
+edge config delivery hardening (§7).
 
 ### 3.3 `ingress-wg-frontdoor` (edge container)
 
 Small Go HTTP server per gateway host (one process can serve several
 Frontdoors — keyed by `Host` header):
 
-- `/` decides locked vs unlocked per request (§6); locked renders the
+- `/` decides locked vs unlocked per request (§7); locked renders the
   branding template, unlocked either 302s to `mesh.redirectURL` or shows the
   unlocked page.
 - `/healthz` for probes.
@@ -244,7 +245,71 @@ update (park), and finalizer removal.
   resources, hard delete relies on the guards above rather than dependency
   analysis.
 
-## 6. Mesh-membership detection (open design point)
+## 6. Observability: heartbeat, probing & speed test
+
+Bidirectional liveness plumbing between control plane and edges, plus a
+client-facing throughput probe. All status writes are surgical raw merge
+patches scoped to their own block, so the edge and the controller never
+clobber each other's fields (verified live: both blocks coexist in one
+status).
+
+### 6.1 Uplink: edge heartbeat (Reporter)
+
+In cluster mode (`--watch`) the edge stamps every served Frontdoor's
+`status.heartbeat` every `-heartbeat-interval` (default 30s, 0 disables):
+
+- `lastReport` — wall-clock check-in time (`kubectl get fd` shows a
+  Heartbeat column; staleness = dead or partitioned edge),
+- `uplinkRttMillis` — edge-measured RTT to the cluster API's `/readyz`
+  (any response counts, including 401 — reaching the API is the signal;
+  `-1` marks a failed measurement),
+- `agentVersion` — stamping binary's version (ldflags-overridable).
+
+Requires the edge's scoped RBAC (`config/rbac/edge-agent.yaml`: frontdoors
+get/list/watch + frontdoors/status patch). Flag mode has no cluster
+connection and logs that heartbeats are disabled.
+
+### 6.2 Downlink: controller probe (Prober)
+
+The controller probes every provisioned (addressed, non-deleting) Frontdoor
+at `http://<status.gateway.address>:<--probe-port>/heartbeat` every
+`--probe-interval` (default 30s; 0 disables), recording `status.probe`:
+lastProbeTime, endpoint, rttMillis, success, and consecutiveFailures
+(reset on success — ready-made alerting input). Probe failures deliberately
+do not flip `Ready` yet; promotion to conditions/flapping logic waits until
+real edges exist so thresholds can be tuned against truth.
+
+Verified live (negative case): with no edge deployed on the droplet, probes
+accumulated consecutiveFailures against arrakis.quadra.cafe while heartbeat
+data from wherever an edge ran persisted alongside.
+
+### 6.3 Speed test (edge-served)
+
+Gated suite for measuring client↔gateway throughput — part of the unlocked
+(in-mesh) experience unless `-speedtest-public` opens it:
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/speedtest` | GET | Branded JS page running the full suite |
+| `/speedtest/ping` | GET | RTT probe (JSON) |
+| `/speedtest/download?bytes=N` | GET | Streams N bytes (default 10 MiB, cap 100 MiB) of process-lifetime random data |
+| `/speedtest/upload` | POST | Consumes the body (cap default 32 MiB, `-speedtest-max-upload-mb`), returns measured Mbit/s |
+
+Outsiders get 403 with an explanatory JSON error. Loopback demo numbers:
+exact-byte 2 MiB downloads and 1 MiB uploads at multi-Gbit/s (memory-bound,
+as expected locally).
+
+### 6.4 Known gaps
+
+- Log pipelines differ (controller: zap/logr; edge + heartbeat: slog);
+  unification queued.
+- The store logs `domains=[]` at startup before the first Apply lands
+  (cosmetic race; routing is correct).
+- No alerting consumer yet: `consecutiveFailures` / heartbeat staleness need
+  a rules-notifier path (PrometheusRule or similar) — deliberate follow-up
+  once real edges are deployed.
+
+## 7. Mesh-membership detection (open design point)
 
 Current scaffold uses source CIDRs (`-mesh-cidrs`) as an interim signal.
 Target model: identify clients by **WireGuard peer identity** — the public key
@@ -261,7 +326,7 @@ presented during the handshake — because NAT makes source IPs unreliable:
 dedicated CR field vs. secrets) and how the edge authenticates handshake
 identity to userspace. Main open question before mesh provisioning lands.
 
-## 7. Security considerations
+## 8. Security considerations
 
 - Private keys never leave the cluster/VPS they're minted on; the controller
   stores them in Secrets and distributes only public keys.
@@ -277,21 +342,26 @@ identity to userspace. Main open question before mesh provisioning lands.
   Consider an allowlist of in-mesh suffixes if the CR API widens beyond
   cluster admins.
 
-## 8. Roadmap
+## 9. Roadmap
 
 1. ~~DNS lifecycle~~ done: ensure/adopt/update/GC + finalizers (DO), verified
    live.
 2. ~~Gateway lifecycle policy~~ done: power-state convergence, cron
    schedules, soft (park) / hard disposal with sharing + protection guards;
    billing verification pending (§5.4).
-3. Decide and implement mesh-membership handshake verification (§6).
-4. WireGuard peer provisioning in the controller (publish keys/config; retire
+3. ~~Bidirectional observability~~ done: edge heartbeat (uplink RTT),
+   controller probing (downlink RTT/failures), gated speed-test suite;
+   all verified live against the real cluster + DO zone.
+4. Deploy the edge onto the gateway droplet (systemd, :8080 beside nginx) —
+   turns downlink probes green and replaces the static portal.
+5. Alerting consumer for probe/heartbeat signals (thresholds, notifier).
+6. Decide and implement mesh-membership handshake verification (§7).
+7. WireGuard peer provisioning in the controller (publish keys/config; retire
    manual `wg-keys.py` flow).
-5. Config delivery hardening: edge watch mode is implemented; still needed —
-   scoped service account for the edge and a reachable API path from the
-   gateway (mesh or exposed endpoint).
-6. Dockerfiles + image build/release for both components; replace the nginx
-   portal with the edge container.
-7. Wildcard-domain DNS tagging support (verify DO API behavior first).
-8. AWS/GCP/Azure adapters behind the same interfaces.
-9. Unlocked-page service discovery (list in-mesh services dynamically).
+8. Config delivery hardening: wire the scoped edge SA into gateway kubeconfigs;
+   decide the mesh-vs-exposed API path for edge→cluster traffic (§7 context).
+9. Dockerfiles landed (untested without a local daemon); add image build/release
+   pipeline and a controller Deployment manifest (leader election on).
+10. Wildcard-domain DNS tagging support (verify DO API behavior first).
+11. AWS/GCP/Azure adapters behind the same interfaces.
+12. Unlocked-page service discovery (list in-mesh services dynamically).

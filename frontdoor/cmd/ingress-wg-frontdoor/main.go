@@ -1,14 +1,18 @@
 // Command ingress-wg-frontdoor is the edge container deployed on a cloud VPS
-// gateway. It serves the locked/unlocked home pages for its Frontdoors.
+// gateway. It serves the locked/unlocked home pages for its Frontdoors,
+// answers operational probes (/heartbeat), and hosts the gated mesh
+// speed-test suite (/speedtest).
 //
 // Two operating modes:
 //
 //   - flag mode (default): serve a single frontdoor configured on the CLI —
 //     useful for bring-up, local development, and gateways that cannot reach
-//     the cluster API yet.
+//     the cluster API yet. Heartbeats are unavailable in this mode.
 //   - cluster mode (--watch): keep a live set of frontdoors in sync with
-//     Frontdoor objects from the cluster and route requests by Host header.
-//     Requires kubeconfig/API access to the cluster (see docs/architecture.md).
+//     Frontdoor objects from the cluster, route requests by Host header, and
+//     report heartbeats (with uplink latency) back into each CR's status.
+//     Requires cluster API access via KUBECONFIG or the --kubeconfig flag
+//     (registered by controller-runtime; see docs/architecture.md).
 //
 // Both modes share the interim mesh-membership signal (-mesh-cidrs) until
 // WireGuard peer identity verification lands.
@@ -24,6 +28,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,20 +37,28 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
+	manager "sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"quadra.iq/k8s/frontdoor/api/v1alpha1"
 	"quadra.iq/k8s/frontdoor/internal/frontdoor"
+	"quadra.iq/k8s/frontdoor/internal/heartbeat"
 )
 
 func main() {
 	ctrl.SetLogger(ctrlzap.New(ctrlzap.UseDevMode(true)))
 
 	var (
-		addr        = flag.String("addr", ":8080", "Address to listen on.")
-		watch       = flag.Bool("watch", false, "Serve frontdoors discovered from the cluster instead of flags.")
-		kubeconfig  = flag.String("kubeconfig", "", "Cluster mode: path to kubeconfig (defaults to KUBECONFIG / ~/.kube/config).")
-		meshCIDRs   = flag.String("mesh-cidrs", "", "Comma-separated CIDRs treated as in-mesh (interim membership signal, both modes).")
+		addr      = flag.String("addr", ":8080", "Address to listen on.")
+		watch     = flag.Bool("watch", false, "Serve frontdoors discovered from the cluster instead of flags.")
+		meshCIDRs = flag.String("mesh-cidrs", "", "Comma-separated CIDRs treated as in-mesh (interim membership signal, both modes).")
+
+		speedtestPublic      = flag.Bool("speedtest-public", false, "Open the speed-test suite to non-mesh clients.")
+		speedtestMaxUploadMB = flag.Int("speedtest-max-upload-mb", 32, "Cap (MiB) for speed-test upload bodies.")
+
+		heartbeatInterval = flag.Duration("heartbeat-interval", 30*time.Second,
+			"Cluster mode: heartbeat/report interval; 0 disables reporting.")
+
 		domain      = flag.String("domain", "", "Flag mode: public hostname this frontdoor answers on.")
 		brandName   = flag.String("brand-name", "", "Flag mode: brand name shown on the home pages (defaults to -domain).")
 		caption     = flag.String("caption", "", "Flag mode: tagline rendered under the brand name.")
@@ -67,21 +80,28 @@ func main() {
 	defer stop()
 
 	if *watch {
-		if err := runClusterMode(ctx, *addr, *kubeconfig, trusted, logger); err != nil {
+		if err := runClusterMode(ctx, *addr, trusted, *speedtestPublic,
+			int64(*speedtestMaxUploadMB)<<20, *heartbeatInterval, logger); err != nil {
 			logger.Error("edge exited", "err", err)
 			os.Exit(1)
 		}
 		return
 	}
 
+	if *heartbeatInterval > 0 {
+		logger.Warn("heartbeat requested but flag mode has no cluster connection; heartbeats disabled")
+	}
+
 	cfg := frontdoor.Config{
-		Domain:       *domain,
-		BrandName:    *brandName,
-		Caption:      *caption,
-		Color:        *color,
-		LogoURL:      *logoURL,
-		RedirectURL:  *redirectURL,
-		TrustedCIDRs: trusted,
+		Domain:                  *domain,
+		BrandName:               *brandName,
+		Caption:                 *caption,
+		Color:                   *color,
+		LogoURL:                 *logoURL,
+		RedirectURL:             *redirectURL,
+		TrustedCIDRs:            trusted,
+		SpeedtestPublic:         *speedtestPublic,
+		SpeedtestMaxUploadBytes: int64(*speedtestMaxUploadMB) << 20,
 	}
 	server, err := frontdoor.NewServer(cfg, logger)
 	if err != nil {
@@ -94,14 +114,13 @@ func main() {
 	}
 }
 
-// runClusterMode starts the config-sync manager and serves the store's
-// frontdoors until ctx is cancelled.
-func runClusterMode(ctx context.Context, addr, kubeconfig string, trusted []*net.IPNet, logger *slog.Logger) error {
-	if kubeconfig != "" {
-		if err := os.Setenv("KUBECONFIG", kubeconfig); err != nil {
-			return fmt.Errorf("setting KUBECONFIG: %w", err)
-		}
-	}
+// runClusterMode starts the config-sync manager (plus the heartbeat
+// reporter, when enabled) and serves the store's frontdoors until ctx is
+// cancelled. Cluster credentials come from KUBECONFIG or the --kubeconfig
+// flag registered by controller-runtime itself.
+func runClusterMode(ctx context.Context, addr string, trusted []*net.IPNet,
+	speedtestPublic bool, maxUploadBytes int64, heartbeatInterval time.Duration, logger *slog.Logger) error {
+
 	restConfig, err := ctrl.GetConfig()
 	if err != nil {
 		return fmt.Errorf("loading kubeconfig: %w", err)
@@ -119,9 +138,28 @@ func runClusterMode(ctx context.Context, addr, kubeconfig string, trusted []*net
 		return fmt.Errorf("creating manager: %w", err)
 	}
 
-	store := frontdoor.NewStore(trusted, logger)
+	store := frontdoor.NewStore(frontdoor.StoreOptions{
+		TrustedCIDRs:            trusted,
+		SpeedtestPublic:         speedtestPublic,
+		SpeedtestMaxUploadBytes: maxUploadBytes,
+		Logger:                  logger,
+	})
 	if err := (&crSync{Client: mgr.GetClient(), Store: store}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up config sync: %w", err)
+	}
+
+	if heartbeatInterval > 0 {
+		reporter, err := heartbeat.NewReporter(mgr.GetClient(), store, restConfig, heartbeatInterval,
+			logger.With("component", "heartbeat"))
+		if err != nil {
+			return fmt.Errorf("building heartbeat reporter: %w", err)
+		}
+		if err := mgr.Add(manager.RunnableFunc(reporter.Run)); err != nil {
+			return fmt.Errorf("registering heartbeat reporter: %w", err)
+		}
+		logger.Info("heartbeat enabled", "interval", heartbeatInterval.String(), "version", heartbeat.AgentVersion)
+	} else {
+		logger.Info("heartbeat disabled")
 	}
 
 	go func() {

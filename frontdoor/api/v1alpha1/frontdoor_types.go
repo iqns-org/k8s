@@ -187,6 +187,59 @@ type FrontdoorStatus struct {
 	// Gateway reports runtime information about the bound edge gateway.
 	// +optional
 	Gateway *GatewayStatus `json:"gateway,omitempty"`
+
+	// Heartbeat carries liveness information reported by the edge container
+	// itself (uplink direction: edge -> cluster).
+	// +optional
+	Heartbeat *HeartbeatStatus `json:"heartbeat,omitempty"`
+
+	// Probe carries controller-measured reachability results for the edge
+	// (downlink direction: cluster -> edge).
+	// +optional
+	Probe *ProbeStatus `json:"probe,omitempty"`
+}
+
+// HeartbeatStatus is the edge-reported liveness block. Written exclusively by
+// the edge container via surgical status patches; the controller never
+// modifies these fields.
+type HeartbeatStatus struct {
+	// LastReport is when the edge last checked in.
+	// +optional
+	LastReport *metav1.Time `json:"lastReport,omitempty"`
+
+	// UplinkRttMillis is the edge-measured round-trip time to the cluster
+	// API in milliseconds (-1 when the last measurement failed).
+	// +optional
+	UplinkRttMillis int64 `json:"uplinkRttMillis,omitempty"`
+
+	// AgentVersion is the version of the edge binary that reported.
+	// +optional
+	AgentVersion string `json:"agentVersion,omitempty"`
+}
+
+// ProbeStatus is the controller-measured reachability block. Written
+// exclusively by the controller's prober.
+type ProbeStatus struct {
+	// LastProbeTime is when the edge was last probed.
+	// +optional
+	LastProbeTime *metav1.Time `json:"lastProbeTime,omitempty"`
+
+	// Endpoint is the URL that was probed.
+	// +optional
+	Endpoint string `json:"endpoint,omitempty"`
+
+	// RttMillis is the round-trip time of the last successful probe.
+	// +optional
+	RttMillis int64 `json:"rttMillis,omitempty"`
+
+	// Success reflects the outcome of the last probe.
+	// +optional
+	Success bool `json:"success,omitempty"`
+
+	// ConsecutiveFailures counts back-to-back failed probes (reset on
+	// success). Useful for alerting thresholds downstream.
+	// +optional
+	ConsecutiveFailures int32 `json:"consecutiveFailures,omitempty"`
 }
 
 // GatewayStatus is the runtime state reported for a frontdoor's edge gateway.
@@ -212,6 +265,7 @@ type GatewayStatus struct {
 // +kubebuilder:printcolumn:name="Domain",type=string,JSONPath=`.spec.domain`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Address",type=string,JSONPath=`.status.gateway.address`
+// +kubebuilder:printcolumn:name="Heartbeat",type=date,JSONPath=`.status.heartbeat.lastReport`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // Frontdoor maps a public subdomain/domain to a cloud VPS gateway and carries

@@ -26,6 +26,9 @@ spec:
     - jsonPath: .status.gateway.address
       name: Address
       type: string
+    - jsonPath: .status.heartbeat.lastReport
+      name: Heartbeat
+      type: date
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -277,6 +280,26 @@ spec:
                       "active", "off", or transitional values).
                     type: string
                 type: object
+              heartbeat:
+                description: |-
+                  Heartbeat carries liveness information reported by the edge container
+                  itself (uplink direction: edge -> cluster).
+                properties:
+                  agentVersion:
+                    description: AgentVersion is the version of the edge binary that
+                      reported.
+                    type: string
+                  lastReport:
+                    description: LastReport is when the edge last checked in.
+                    format: date-time
+                    type: string
+                  uplinkRttMillis:
+                    description: |-
+                      UplinkRttMillis is the edge-measured round-trip time to the cluster
+                      API in milliseconds (-1 when the last measurement failed).
+                    format: int64
+                    type: integer
+                type: object
               observedGeneration:
                 description: |-
                   ObservedGeneration reflects the generation of the most recently
@@ -291,6 +314,33 @@ spec:
                 - Active
                 - Degraded
                 type: string
+              probe:
+                description: |-
+                  Probe carries controller-measured reachability results for the edge
+                  (downlink direction: cluster -> edge).
+                properties:
+                  consecutiveFailures:
+                    description: |-
+                      ConsecutiveFailures counts back-to-back failed probes (reset on
+                      success). Useful for alerting thresholds downstream.
+                    format: int32
+                    type: integer
+                  endpoint:
+                    description: Endpoint is the URL that was probed.
+                    type: string
+                  lastProbeTime:
+                    description: LastProbeTime is when the edge was last probed.
+                    format: date-time
+                    type: string
+                  rttMillis:
+                    description: RttMillis is the round-trip time of the last successful
+                      probe.
+                    format: int64
+                    type: integer
+                  success:
+                    description: Success reflects the outcome of the last probe.
+                    type: boolean
+                type: object
             type: object
         type: object
     served: true

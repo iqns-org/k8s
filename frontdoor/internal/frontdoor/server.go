@@ -5,18 +5,29 @@
 //     only, with a hint that joining the mesh unlocks access),
 //   - unlocked: rendered for trusted in-mesh clients; redirects them to the
 //     configured in-mesh URL when one is set.
+//
+// It also exposes operational endpoints: /heartbeat (probed by the
+// controller) and a gated /speedtest suite (ping/download/upload) for
+// measuring client throughput to the gateway.
 package frontdoor
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"regexp"
+	"strconv"
+	"sync"
 	"time"
+
+	"quadra.iq/k8s/frontdoor/internal/heartbeat"
 )
 
 // shutdownTimeout bounds graceful shutdown of the HTTP server.
@@ -26,6 +37,33 @@ const shutdownTimeout = 10 * time.Second
 // validates this too; the edge re-checks because it may run on config it
 // does not fully trust (e.g. pushed by the controller).
 var colorPattern = regexp.MustCompile(`^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$`)
+
+// Speed-test sizing defaults.
+const (
+	speedtestDefaultDownloadBytes = 10 << 20 // 10 MiB
+	speedtestMaxDownloadBytes     = 100 << 20
+	speedtestDefaultUploadCap     = 32 << 20 // 32 MiB request cap
+	downloadBlockSize             = 64 << 10 // random block repeated for streams
+)
+
+// downloadBlock is generated once per process and reused for every download.
+var (
+	downloadOnce       sync.Once
+	downloadBlock      []byte
+	downloadBlockError error
+)
+
+func getDownloadBlock() ([]byte, error) {
+	downloadOnce.Do(func() {
+		downloadBlock = make([]byte, downloadBlockSize)
+		if _, err := rand.Read(downloadBlock); err != nil {
+			downloadBlockError = err
+			// Fall back to zeros: still valid bytes, just compressible.
+			downloadBlock = make([]byte, downloadBlockSize)
+		}
+	})
+	return downloadBlock, downloadBlockError
+}
 
 // Config holds everything the edge container needs to serve one Frontdoor.
 // In production this is delivered by ingress-wg-controller (the frontdoor
@@ -49,6 +87,14 @@ type Config struct {
 	// interim membership signal until WireGuard peer identity verification
 	// lands (see isMeshClient).
 	TrustedCIDRs []*net.IPNet
+
+	// SpeedtestPublic opens the speed-test endpoints to non-mesh clients.
+	// Default false: the suite is part of the unlocked (in-mesh) experience.
+	SpeedtestPublic bool
+
+	// SpeedtestMaxUploadBytes caps upload request bodies (default 32 MiB).
+	// +optional handled via 0 => default.
+	SpeedtestMaxUploadBytes int64
 }
 
 type pageData struct {
@@ -112,13 +158,72 @@ h1 { font-size: 2rem; overflow-wrap: anywhere; }
 </body>
 </html>`
 
+const speedtestPage = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.BrandName}} — speed test</title>
+<style>
+:root { --accent: #38bdf8; }
+* { box-sizing: border-box; margin: 0; }
+body { font-family: system-ui, sans-serif; background: #0b0e14; color: #e6e9ef; min-height: 100vh; display: grid; place-items: center; }
+.card { text-align: center; padding: 3rem 2rem; background: #11151f; border-top: 4px solid var(--accent); border-radius: 8px; max-width: 34rem; width: 100%; }
+h1 { font-size: 1.5rem; margin-bottom: 1.5rem; }
+button { font: inherit; padding: .6rem 1.4rem; border-radius: 6px; border: 1px solid var(--accent); background: transparent; color: var(--accent); cursor: pointer; }
+pre { text-align: left; margin-top: 1.5rem; color: #9aa3b2; white-space: pre-wrap; min-height: 6rem; }
+</style>
+</head>
+<body>
+<main class="card">
+<h1>{{.BrandName}} — mesh speed test</h1>
+<button id="run" onclick="run()">Run speed test</button>
+<pre id="out">idle</pre>
+</main>
+<script>
+async function run() {
+  const out = document.getElementById('out');
+  const btn = document.getElementById('run');
+  btn.disabled = true;
+  try {
+    let t0 = performance.now();
+    await fetch('ping', {cache: 'no-store'});
+    out.textContent = 'ping: ' + (performance.now() - t0).toFixed(1) + ' ms\n';
+
+    out.textContent += 'downloading 10 MB...\n';
+    t0 = performance.now();
+    const resp = await fetch('download?bytes=10485760', {cache: 'no-store'});
+    const buf = await resp.arrayBuffer();
+    const dMs = performance.now() - t0;
+    out.textContent += 'download: ' + ((buf.byteLength * 8 / 1000) / dMs).toFixed(1) + ' Mbit/s (' + dMs.toFixed(0) + ' ms)\n';
+
+    out.textContent += 'uploading 4 MB...\n';
+    const blob = new Blob([new Uint8Array(crypto.getRandomValues(new Uint8Array(4 << 20)))]);
+    t0 = performance.now();
+    const up = await fetch('upload', {method: 'POST', body: blob});
+    const jr = await up.json();
+    out.textContent += 'upload: ' + jr.mbit_per_sec + ' Mbit/s (' + jr.bytes + ' bytes)\n';
+
+    out.textContent += 'done.';
+  } catch (err) {
+    out.textContent += 'error: ' + err;
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>`
+
 // Server is the HTTP front door for a single Frontdoor resource.
 type Server struct {
-	cfg         Config
-	color       string
-	tplLocked   *template.Template
-	tplUnlocked *template.Template
-	logger      *slog.Logger
+	cfg          Config
+	color        string
+	tplLocked    *template.Template
+	tplUnlocked  *template.Template
+	tplSpeedtest *template.Template
+	mux          http.Handler // prebuilt route table (see Handler)
+	logger       *slog.Logger
 }
 
 // NewServer validates cfg and compiles the page templates.
@@ -147,26 +252,35 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	if s.tplUnlocked, err = template.New("unlocked").Parse(unlockedPage); err != nil {
 		return nil, fmt.Errorf("frontdoor: parsing unlocked page: %w", err)
 	}
+	if s.tplSpeedtest, err = template.New("speedtest").Parse(speedtestPage); err != nil {
+		return nil, fmt.Errorf("frontdoor: parsing speedtest page: %w", err)
+	}
+	s.mux = s.buildMux()
 	return s, nil
 }
 
-// Handler exposes the routes of this frontdoor.
-func (s *Server) Handler() http.Handler {
+// buildMux constructs the route table once at startup.
+func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleHome)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("GET /heartbeat", s.handleHeartbeat)
+	mux.HandleFunc("GET /speedtest", s.handleSpeedtestPage)
+	mux.HandleFunc("GET /speedtest/ping", s.handleSpeedtestPing)
+	mux.HandleFunc("GET /speedtest/download", s.handleSpeedtestDownload)
+	mux.HandleFunc("POST /speedtest/upload", s.handleSpeedtestUpload)
 	return mux
 }
 
+// Handler exposes the routes of this frontdoor.
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
-	data := pageData{
-		Domain:    s.cfg.Domain,
-		BrandName: s.cfg.BrandName,
-		Caption:   s.cfg.Caption,
-		LogoURL:   s.cfg.LogoURL,
-	}
+	data := s.pageData()
 
 	if s.isMeshClient(r) {
 		if s.cfg.RedirectURL != "" {
@@ -177,6 +291,149 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, s.tplLocked, data)
+}
+
+// handleHeartbeat answers the controller's downlink probes. Deliberately
+// unauthenticated and cheap: reachability is the signal being measured.
+func (s *Server) handleHeartbeat(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"version": heartbeat.AgentVersion,
+		"domain":  s.cfg.Domain,
+		"time":    time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleSpeedtestPage(w http.ResponseWriter, r *http.Request) {
+	if !s.allowSpeedtest(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = s.tplSpeedtest.Execute(w, s.pageData())
+}
+
+func (s *Server) handleSpeedtestPing(w http.ResponseWriter, r *http.Request) {
+	if !s.allowSpeedtest(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pong":                 true,
+		"server_time_unixnano": time.Now().UnixNano(),
+	})
+}
+
+// handleSpeedtestDownload streams a pseudo-random payload so clients can
+// measure throughput. Size is clamped between 1 byte and 100 MiB.
+func (s *Server) handleSpeedtestDownload(w http.ResponseWriter, r *http.Request) {
+	if !s.allowSpeedtest(w, r) {
+		return
+	}
+	bytes := resolveDownloadBytes(r.URL.Query().Get("bytes"))
+
+	block, _ := getDownloadBlock()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(bytes, 10))
+	w.Header().Set("Cache-Control", "no-store")
+
+	start := time.Now()
+	remaining := bytes
+	for remaining > 0 {
+		chunk := block
+		if int64(len(chunk)) > remaining {
+			chunk = chunk[:remaining]
+		}
+		if _, err := w.Write(chunk); err != nil {
+			s.logger.Debug("speedtest download aborted", "err", err, "written", bytes-remaining)
+			return
+		}
+		remaining -= int64(len(chunk))
+	}
+	elapsed := time.Since(start)
+	if elapsed > 0 {
+		s.logger.Debug("speedtest download served",
+			"bytes", bytes, "mbit_per_sec", float64(bytes*8)/elapsed.Seconds()/1e6)
+	}
+}
+
+// handleSpeedtestUpload consumes (and discards) an uploaded body, returning
+// measured throughput. Bodies above the cap are rejected with 413.
+func (s *Server) handleSpeedtestUpload(w http.ResponseWriter, r *http.Request) {
+	if !s.allowSpeedtest(w, r) {
+		return
+	}
+	cap := int64(speedtestDefaultUploadCap)
+	if s.cfg.SpeedtestMaxUploadBytes > 0 {
+		cap = s.cfg.SpeedtestMaxUploadBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, cap)
+
+	start := time.Now()
+	n, err := io.Copy(io.Discard, r.Body)
+	elapsed := time.Since(start)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error": fmt.Sprintf("upload exceeds %d bytes", cap),
+			})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	mbps := 0.0
+	if elapsed > 0 {
+		mbps = float64(n*8) / elapsed.Seconds() / 1e6
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bytes":        n,
+		"elapsed_ms":   elapsed.Milliseconds(),
+		"mbit_per_sec": mathRound1(mbps),
+	})
+}
+
+func mathRound1(v float64) float64 {
+	return float64(int64(v*10+0.5)) / 10
+}
+
+// resolveDownloadBytes parses and clamps the ?bytes= query parameter.
+func resolveDownloadBytes(raw string) int64 {
+	n := int64(speedtestDefaultDownloadBytes)
+	if raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			n = parsed
+		}
+	}
+	return min(n, speedtestMaxDownloadBytes)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// allowSpeedtest gates the speed-test suite: mesh clients always pass;
+// others only when SpeedtestPublic is enabled. Writes the rejection itself.
+func (s *Server) allowSpeedtest(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.SpeedtestPublic || s.isMeshClient(r) {
+		return true
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"error": "speed test requires mesh membership (join the mesh, or enable -speedtest-public)",
+	})
+	return false
+}
+
+func (s *Server) pageData() pageData {
+	return pageData{
+		Domain:    s.cfg.Domain,
+		BrandName: s.cfg.BrandName,
+		Caption:   s.cfg.Caption,
+		LogoURL:   s.cfg.LogoURL,
+	}
 }
 
 // isMeshClient decides whether a request comes from a trusted client inside

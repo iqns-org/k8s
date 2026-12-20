@@ -8,9 +8,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -18,10 +20,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
+	manager "sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"quadra.iq/k8s/frontdoor/api/v1alpha1"
 	"quadra.iq/k8s/frontdoor/internal/controller"
+	"quadra.iq/k8s/frontdoor/internal/heartbeat"
 	do "quadra.iq/k8s/frontdoor/internal/providers/digitalocean"
 )
 
@@ -55,6 +59,13 @@ func main() {
 		"IPv4 address soft-deleted frontdoors are re-pointed to (generic holding page). Empty: soft deletes fall back to removing DNS records.")
 	flag.StringVar(&protectedRaw, "protected-instances", "",
 		"Comma-separated gateway instances that hard delete may never destroy (e.g. mesh-coupled droplets).")
+	var probeInterval time.Duration
+	var probePort int
+	var probeTimeout time.Duration
+	flag.DurationVar(&probeInterval, "probe-interval", 30*time.Second,
+		"How often to probe each active frontdoor's edge over HTTP; 0 disables probing.")
+	flag.IntVar(&probePort, "probe-port", 8080, "TCP port of the edge container's /heartbeat endpoint.")
+	flag.DurationVar(&probeTimeout, "probe-timeout", 5*time.Second, "Per-probe HTTP timeout.")
 	flag.Parse()
 
 	// Credentials come from the environment — same variable as gitops/.env.
@@ -113,6 +124,20 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Frontdoor")
 		os.Exit(1)
+	}
+
+	if probeInterval > 0 {
+		// Heartbeat/prober packages log via slog; the manager logs via logr.
+		// Unifying the two pipelines is a known cleanup item.
+		prober := heartbeat.NewProber(mgr.GetClient(), probeInterval, probeTimeout, probePort,
+			slog.Default())
+		if err := mgr.Add(manager.RunnableFunc(prober.Run)); err != nil {
+			setupLog.Error(err, "unable to register edge prober")
+			os.Exit(1)
+		}
+		setupLog.Info("edge probing enabled", "interval", probeInterval.String(), "port", probePort)
+	} else {
+		setupLog.Info("edge probing disabled")
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

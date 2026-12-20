@@ -1,4 +1,4 @@
-MODULE        := git.quadra.lan/quadra/k8s
+MODULE        := quadra.iq/k8s/frontdoor
 BIN_DIR       ?= bin
 CONTROLLER_GEN_VERSION ?= v0.16.5
 CRD_OUTPUT    ?= config/crd/bases

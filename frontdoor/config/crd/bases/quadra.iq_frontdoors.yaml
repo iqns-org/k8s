@@ -29,6 +29,9 @@ spec:
     - jsonPath: .status.heartbeat.lastReport
       name: Heartbeat
       type: date
+    - jsonPath: .status.probe.lastProbeTime
+      name: Probe
+      type: date
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date

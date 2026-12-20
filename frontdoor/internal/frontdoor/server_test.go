@@ -252,7 +252,7 @@ func TestSpeedtestPageRenders(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"Acme", "speed test", "fetch('ping'"} {
+	for _, want := range []string{"Acme", "speed test", "fetch('/speedtest/ping'"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("speedtest page missing %q", want)
 		}

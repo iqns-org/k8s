@@ -196,7 +196,7 @@ async function run() {
   btn.disabled = true;
   try {
     let t0 = performance.now();
-    await fetch('ping', {cache: 'no-store'});
+    await fetch('/speedtest/ping', {cache: 'no-store'});
     out.textContent = 'ping: ' + (performance.now() - t0).toFixed(1) + ' ms\n';
 
     out.textContent += 'downloading 10 MB...\n';

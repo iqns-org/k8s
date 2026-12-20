@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"os/exec"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -230,14 +229,4 @@ func remoteIP(r *http.Request) net.IP {
 		host = r.RemoteAddr
 	}
 	return net.ParseIP(host)
-}
-
-// sortedKeys returns the sorted public keys of trustedPeers (tests only).
-func sortedKeys(m map[string]TrustedPeer) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

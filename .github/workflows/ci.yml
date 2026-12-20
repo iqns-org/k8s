@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontdoor/**'
+      - '.github/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'frontdoor/**'
+
+concurrency:
+  group: frontdoor-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout k8s
+        uses: actions/checkout@v4
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.0'
+          cache: true
+
+      - name: Build + vet + test
+        working-directory: frontdoor
+        run: |
+          go mod tidy
+          go build ./...
+          go vet ./...
+          go test ./...
+
+      - name: Lint
+        working-directory: frontdoor
+        run: |
+          gofmt -l . || { echo "gofmt found issues"; exit 1; }

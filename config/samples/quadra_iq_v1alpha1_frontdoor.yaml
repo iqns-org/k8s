@@ -1,0 +1,19 @@
+# Example Frontdoor matching the current production setup: the quadra-wg-mesh
+# droplet serving arrakis.quadra.cafe (see gitops/scripts/do-deploy-dns.sh).
+apiVersion: quadra.iq/v1alpha1
+kind: Frontdoor
+metadata:
+  name: mesh-gateway
+  namespace: quadra
+spec:
+  domain: arrakis.quadra.cafe
+  gateway:
+    provider: digitalocean
+    region: nyc3
+    instance: quadra-wg-mesh # droplet name or numeric ID
+  branding:
+    brandName: Quadra Mesh
+    caption: WireGuard-protected control plane
+    color: "#0f766e"
+  mesh:
+    redirectURL: https://quadra.lan

@@ -1,0 +1,38 @@
+# Policy-driven frontdoor example: business-hours gateway with soft delete.
+#
+# The gateway is powered on weekdays 08:00–19:00 (cost control windows are
+# plain cron pairs; timezone defaults to UTC) and, when the Frontdoor is
+# deleted, its A record is re-pointed at the controller's holding page
+# instead of being removed (onDelete: Soft — the default).
+#
+# For hard disposal (remove the A record AND destroy the droplet), set:
+#
+#   lifecycle:
+#     onDelete: Hard
+#
+# Hard delete skips droplet destruction when another live Frontdoor shares
+# the instance, or when the instance is listed in the controller's
+# --protected-instances flag.
+apiVersion: quadra.iq/v1alpha1
+kind: Frontdoor
+metadata:
+  name: weekday-office
+  namespace: quadra
+spec:
+  domain: office.quadra.cafe # example; pick a real subdomain of your zone
+  gateway:
+    provider: digitalocean
+    region: nyc3
+    instance: quadra-wg-edge-01 # dedicated gateway recommended for Hard delete
+  branding:
+    brandName: Office
+    caption: Weekdays 08:00–19:00
+    color: "#f59e0b"
+  lifecycle:
+    state: Running
+    schedule:
+      start: "0 8 * * 1-5"
+      stop: "0 19 * * 1-5"
+    onDelete: Soft
+  mesh:
+    redirectURL: https://quadra.lan

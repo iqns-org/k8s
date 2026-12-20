@@ -1,0 +1,39 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ingress-wg-controller
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - quadra.iq
+  resources:
+  - frontdoors
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - quadra.iq
+  resources:
+  - frontdoors/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - quadra.iq
+  resources:
+  - frontdoors/status
+  verbs:
+  - get
+  - patch
+  - update

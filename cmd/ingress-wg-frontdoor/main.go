@@ -1,0 +1,197 @@
+// Command ingress-wg-frontdoor is the edge container deployed on a cloud VPS
+// gateway. It serves the locked/unlocked home pages for its Frontdoors.
+//
+// Two operating modes:
+//
+//   - flag mode (default): serve a single frontdoor configured on the CLI —
+//     useful for bring-up, local development, and gateways that cannot reach
+//     the cluster API yet.
+//   - cluster mode (--watch): keep a live set of frontdoors in sync with
+//     Frontdoor objects from the cluster and route requests by Host header.
+//     Requires kubeconfig/API access to the cluster (see docs/architecture.md).
+//
+// Both modes share the interim mesh-membership signal (-mesh-cidrs) until
+// WireGuard peer identity verification lands.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"quadra.iq/k8s/frontdoor/api/v1alpha1"
+	"quadra.iq/k8s/frontdoor/internal/frontdoor"
+)
+
+func main() {
+	ctrl.SetLogger(ctrlzap.New(ctrlzap.UseDevMode(true)))
+
+	var (
+		addr        = flag.String("addr", ":8080", "Address to listen on.")
+		watch       = flag.Bool("watch", false, "Serve frontdoors discovered from the cluster instead of flags.")
+		kubeconfig  = flag.String("kubeconfig", "", "Cluster mode: path to kubeconfig (defaults to KUBECONFIG / ~/.kube/config).")
+		meshCIDRs   = flag.String("mesh-cidrs", "", "Comma-separated CIDRs treated as in-mesh (interim membership signal, both modes).")
+		domain      = flag.String("domain", "", "Flag mode: public hostname this frontdoor answers on.")
+		brandName   = flag.String("brand-name", "", "Flag mode: brand name shown on the home pages (defaults to -domain).")
+		caption     = flag.String("caption", "", "Flag mode: tagline rendered under the brand name.")
+		color       = flag.String("color", "", "Flag mode: accent color as hex, e.g. #0f766e.")
+		logoURL     = flag.String("logo-url", "", "Flag mode: optional logo image URL.")
+		redirectURL = flag.String("redirect-url", "", "Flag mode: in-mesh URL trusted clients are redirected to.")
+	)
+	flag.Parse()
+
+	logger := slog.Default()
+
+	trusted, err := parseCIDRs(*meshCIDRs)
+	if err != nil {
+		logger.Error("invalid -mesh-cidrs", "err", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *watch {
+		if err := runClusterMode(ctx, *addr, *kubeconfig, trusted, logger); err != nil {
+			logger.Error("edge exited", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	cfg := frontdoor.Config{
+		Domain:       *domain,
+		BrandName:    *brandName,
+		Caption:      *caption,
+		Color:        *color,
+		LogoURL:      *logoURL,
+		RedirectURL:  *redirectURL,
+		TrustedCIDRs: trusted,
+	}
+	server, err := frontdoor.NewServer(cfg, logger)
+	if err != nil {
+		logger.Error("invalid frontdoor configuration", "err", err)
+		os.Exit(1)
+	}
+	if err := server.Run(ctx, *addr); err != nil {
+		logger.Error("frontdoor exited", "err", err)
+		os.Exit(1)
+	}
+}
+
+// runClusterMode starts the config-sync manager and serves the store's
+// frontdoors until ctx is cancelled.
+func runClusterMode(ctx context.Context, addr, kubeconfig string, trusted []*net.IPNet, logger *slog.Logger) error {
+	if kubeconfig != "" {
+		if err := os.Setenv("KUBECONFIG", kubeconfig); err != nil {
+			return fmt.Errorf("setting KUBECONFIG: %w", err)
+		}
+	}
+	restConfig, err := ctrl.GetConfig()
+	if err != nil {
+		return fmt.Errorf("loading kubeconfig: %w", err)
+	}
+
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(v1alpha1.AddToScheme(scheme))
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+		Scheme:  scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"}, // edge exposes no metrics endpoint
+	})
+	if err != nil {
+		return fmt.Errorf("creating manager: %w", err)
+	}
+
+	store := frontdoor.NewStore(trusted, logger)
+	if err := (&crSync{Client: mgr.GetClient(), Store: store}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setting up config sync: %w", err)
+	}
+
+	go func() {
+		if err := mgr.Start(ctx); err != nil {
+			logger.Error("config-sync manager stopped", "err", err)
+		}
+	}()
+
+	// Don't serve until the cache reflects current cluster state.
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		return fmt.Errorf("waiting for cache sync: cancelled or failed")
+	}
+	logger.Info("serving frontdoors from cluster", "domains", store.Domains())
+
+	return frontdoor.Serve(ctx, addr, store.Handler(), logger)
+}
+
+// crSync keeps the frontdoor.Store in sync with Frontdoor objects: the
+// initial list plus watches apply branding/routing config live and remove
+// deleted frontdoors without restarts.
+type crSync struct {
+	client.Client
+	Store *frontdoor.Store
+}
+
+func (r *crSync) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var fd v1alpha1.Frontdoor
+	if err := r.Get(ctx, req.NamespacedName, &fd); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.Store.Remove(req.NamespacedName.String())
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	cfg := frontdoor.Config{
+		Domain:    fd.Spec.Domain,
+		BrandName: fd.Spec.Branding.BrandName,
+		Caption:   fd.Spec.Branding.Caption,
+		Color:     fd.Spec.Branding.Color,
+		LogoURL:   fd.Spec.Branding.LogoURL,
+	}
+	if fd.Spec.Mesh != nil {
+		cfg.RedirectURL = fd.Spec.Mesh.RedirectURL
+	}
+	if err := r.Store.Apply(req.NamespacedName.String(), fd.Spec.Domain, cfg); err != nil {
+		return ctrl.Result{}, err // backoff-retry; last good config keeps serving
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *crSync) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("frontdoor-config-sync").
+		For(&v1alpha1.Frontdoor{}).
+		Complete(r)
+}
+
+func parseCIDRs(raw string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, cidr := range strings.Split(raw, ",") {
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			continue
+		}
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid CIDR %q: %w", cidr, err)
+		}
+		out = append(out, network)
+	}
+	return out, nil
+}

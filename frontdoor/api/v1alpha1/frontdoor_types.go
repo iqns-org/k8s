@@ -163,6 +163,48 @@ type Mesh struct {
 	// +kubebuilder:validation:Pattern=`^https?://`
 	// +kubebuilder:validation:MaxLength=2048
 	RedirectURL string `json:"redirectURL,omitempty"`
+
+	// PeerVerification selects how the edge decides whether a client is
+	// inside the WireGuard mesh.
+	//
+	//   - "cidr":   source-address matching (interim, NAT-unfriendly) — the
+	//     current default until WireGuard peer keys are published.
+	//   - "wireguard": the connecting client's WireGuard peer public key is
+	//     checked against TrustedPeers. The edge resolves the peer owning the
+	//     connection's tunnel IP via `wg show` (requires the edge to run on
+	//     the host that terminates wg0) and refuses connections whose peer
+	//     key is not trusted.
+	// +kubebuilder:validation:Enum=cidr;wireguard
+	// +kubebuilder:default=cidr
+	// +optional
+	PeerVerification string `json:"peerVerification,omitempty"`
+
+	// TrustedPeers lists WireGuard peers allowed to reach this frontdoor
+	// when peerVerification=wireguard. The controller publishes these from
+	// the mesh topology it provisions; the edge enforces them per-request.
+	// Empty list means "trust nothing in wireguard mode".
+	// +optional
+	TrustedPeers []TrustedPeer `json:"trustedPeers,omitempty"`
+}
+
+// TrustedPeer is a WireGuard peer whose key the edge accepts as in-mesh.
+type TrustedPeer struct {
+	// Name is a human label for diagnostics (e.g. "mac00", "do-droplet").
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	Name string `json:"name"`
+
+	// PublicKey is the WireCurve25519 public key (base64, 44 chars) of the
+	// peer. The edge only accepts connections whose verified peer key matches
+	// one of these.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9+/]{43}=$`
+	PublicKey string `json:"publicKey"`
+
+	// TunnelIP is the peer's WireGuard tunnel address (e.g. 10.88.0.5). The
+	// edge uses this to map an incoming connection to its peer via `wg show`.
+	// +kubebuilder:validation:Pattern=`^((25[0-5]|(2[0-4]|1[0-9]|[1-9]|)[0-9])(\.(25[0-5]|(2[0-4]|1[0-9]|[1-9]|)[0-9])){3})(\/([0-9]|[1-2][0-9]|3[0-2]))?$`
+	// +optional
+	TunnelIP string `json:"tunnelIP,omitempty"`
 }
 
 // FrontdoorStatus represents actual state of a Frontdoor as observed by the

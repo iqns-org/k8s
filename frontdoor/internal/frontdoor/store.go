@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"quadra.iq/k8s/frontdoor/internal/peer"
 )
 
 // StoreOptions configures a Store at construction time.
@@ -18,6 +20,12 @@ type StoreOptions struct {
 	SpeedtestPublic bool
 	// SpeedtestMaxUploadBytes caps upload bodies (0 => package default).
 	SpeedtestMaxUploadBytes int64
+	// PeerVerification selects the mesh-membership mode shared by all
+	// served frontdoors ("cidr" or "wireguard").
+	PeerVerification string
+	// TrustedPeers are the WireGuard peers trusted when PeerVerification is
+	// wireguard.
+	TrustedPeers []peer.TrustedPeer
 	// Logger for server construction failures.
 	Logger *slog.Logger
 }
@@ -55,6 +63,8 @@ func NewStore(opts StoreOptions) *Store {
 // routing. Policy knobs from the store override anything in cfg.
 func (s *Store) Apply(ownerKey, domain string, cfg Config) error {
 	cfg.TrustedCIDRs = s.opts.TrustedCIDRs
+	cfg.PeerVerification = s.opts.PeerVerification
+	cfg.TrustedPeers = s.opts.TrustedPeers
 	cfg.SpeedtestPublic = s.opts.SpeedtestPublic
 	cfg.SpeedtestMaxUploadBytes = s.opts.SpeedtestMaxUploadBytes
 

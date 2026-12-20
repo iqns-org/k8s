@@ -43,15 +43,18 @@ import (
 	"quadra.iq/k8s/frontdoor/api/v1alpha1"
 	"quadra.iq/k8s/frontdoor/internal/frontdoor"
 	"quadra.iq/k8s/frontdoor/internal/heartbeat"
+	"quadra.iq/k8s/frontdoor/internal/peer"
 )
 
 func main() {
 	ctrl.SetLogger(ctrlzap.New(ctrlzap.UseDevMode(true)))
 
 	var (
-		addr      = flag.String("addr", ":8080", "Address to listen on.")
-		watch     = flag.Bool("watch", false, "Serve frontdoors discovered from the cluster instead of flags.")
-		meshCIDRs = flag.String("mesh-cidrs", "", "Comma-separated CIDRs treated as in-mesh (interim membership signal, both modes).")
+		addr             = flag.String("addr", ":8080", "Address to listen on.")
+		watch            = flag.Bool("watch", false, "Serve frontdoors discovered from the cluster instead of flags.")
+		meshCIDRs        = flag.String("mesh-cidrs", "", "Comma-separated CIDRs treated as in-mesh (interim membership signal, both modes).")
+		peerVerification = flag.String("peer-verification", "cidr", "Mesh membership mode: cidr (interim) or wireguard.")
+		meshPeers        = flag.String("mesh-peers", "", "Comma-separated trusted peers as name:pubkey:tunnelIP (wireguard mode).")
 
 		speedtestPublic      = flag.Bool("speedtest-public", false, "Open the speed-test suite to non-mesh clients.")
 		speedtestMaxUploadMB = flag.Int("speedtest-max-upload-mb", 32, "Cap (MiB) for speed-test upload bodies.")
@@ -75,13 +78,18 @@ func main() {
 		logger.Error("invalid -mesh-cidrs", "err", err)
 		os.Exit(1)
 	}
+	trustedPeers, err := parseTrustedPeers(*meshPeers)
+	if err != nil {
+		logger.Error("invalid -mesh-peers", "err", err)
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	if *watch {
-		if err := runClusterMode(ctx, *addr, trusted, *speedtestPublic,
-			int64(*speedtestMaxUploadMB)<<20, *heartbeatInterval, logger); err != nil {
+		if err := runClusterMode(ctx, *addr, trusted, *peerVerification, trustedPeers,
+			*speedtestPublic, int64(*speedtestMaxUploadMB)<<20, *heartbeatInterval, logger); err != nil {
 			logger.Error("edge exited", "err", err)
 			os.Exit(1)
 		}
@@ -119,6 +127,7 @@ func main() {
 // cancelled. Cluster credentials come from KUBECONFIG or the --kubeconfig
 // flag registered by controller-runtime itself.
 func runClusterMode(ctx context.Context, addr string, trusted []*net.IPNet,
+	peerVerification string, trustedPeers []peer.TrustedPeer,
 	speedtestPublic bool, maxUploadBytes int64, heartbeatInterval time.Duration, logger *slog.Logger) error {
 
 	restConfig, err := ctrl.GetConfig()
@@ -140,6 +149,8 @@ func runClusterMode(ctx context.Context, addr string, trusted []*net.IPNet,
 
 	store := frontdoor.NewStore(frontdoor.StoreOptions{
 		TrustedCIDRs:            trusted,
+		PeerVerification:        peerVerification,
+		TrustedPeers:            trustedPeers,
 		SpeedtestPublic:         speedtestPublic,
 		SpeedtestMaxUploadBytes: maxUploadBytes,
 		Logger:                  logger,
@@ -204,6 +215,14 @@ func (r *crSync) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, 
 	}
 	if fd.Spec.Mesh != nil {
 		cfg.RedirectURL = fd.Spec.Mesh.RedirectURL
+		cfg.PeerVerification = fd.Spec.Mesh.PeerVerification
+		for _, p := range fd.Spec.Mesh.TrustedPeers {
+			cfg.TrustedPeers = append(cfg.TrustedPeers, peer.TrustedPeer{
+				Name:      p.Name,
+				PublicKey: p.PublicKey,
+				TunnelIP:  p.TunnelIP,
+			})
+		}
 	}
 	if err := r.Store.Apply(req.NamespacedName.String(), fd.Spec.Domain, cfg); err != nil {
 		return ctrl.Result{}, err // backoff-retry; last good config keeps serving
@@ -230,6 +249,28 @@ func parseCIDRs(raw string) ([]*net.IPNet, error) {
 			return nil, fmt.Errorf("invalid CIDR %q: %w", cidr, err)
 		}
 		out = append(out, network)
+	}
+	return out, nil
+}
+
+func parseTrustedPeers(raw string) ([]peer.TrustedPeer, error) {
+	var out []peer.TrustedPeer
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, ":", 3)
+		if len(parts) < 2 {
+			return nil, fmt.Errorf("invalid peer %q: want name:pubkey[:tunnelIP]", entry)
+		}
+		out = append(out, peer.TrustedPeer{
+			Name:      parts[0],
+			PublicKey: parts[1],
+		})
+		if len(parts) == 3 {
+			out[len(out)-1].TunnelIP = parts[2]
+		}
 	}
 	return out, nil
 }

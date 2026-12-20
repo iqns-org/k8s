@@ -182,6 +182,23 @@ spec:
                   Mesh controls behavior for clients authenticated inside the WireGuard
                   mesh.
                 properties:
+                  peerVerification:
+                    default: cidr
+                    description: |-
+                      PeerVerification selects how the edge decides whether a client is
+                      inside the WireGuard mesh.
+
+                        - "cidr":   source-address matching (interim, NAT-unfriendly) — the
+                          current default until WireGuard peer keys are published.
+                        - "wireguard": the connecting client's WireGuard peer public key is
+                          checked against TrustedPeers. The edge resolves the peer owning the
+                          connection's tunnel IP via `wg show` (requires the edge to run on
+                          the host that terminates wg0) and refuses connections whose peer
+                          key is not trusted.
+                    enum:
+                    - cidr
+                    - wireguard
+                    type: string
                   redirectURL:
                     description: |-
                       RedirectURL is the in-mesh URL trusted clients are redirected to upon
@@ -190,6 +207,40 @@ spec:
                     maxLength: 2048
                     pattern: ^https?://
                     type: string
+                  trustedPeers:
+                    description: |-
+                      TrustedPeers lists WireGuard peers allowed to reach this frontdoor
+                      when peerVerification=wireguard. The controller publishes these from
+                      the mesh topology it provisions; the edge enforces them per-request.
+                      Empty list means "trust nothing in wireguard mode".
+                    items:
+                      description: TrustedPeer is a WireGuard peer whose key the edge
+                        accepts as in-mesh.
+                      properties:
+                        name:
+                          description: Name is a human label for diagnostics (e.g.
+                            "mac00", "do-droplet").
+                          maxLength: 64
+                          minLength: 1
+                          type: string
+                        publicKey:
+                          description: |-
+                            PublicKey is the WireCurve25519 public key (base64, 44 chars) of the
+                            peer. The edge only accepts connections whose verified peer key matches
+                            one of these.
+                          pattern: ^[A-Za-z0-9+/]{43}=$
+                          type: string
+                        tunnelIP:
+                          description: |-
+                            TunnelIP is the peer's WireGuard tunnel address (e.g. 10.88.0.5). The
+                            edge uses this to map an incoming connection to its peer via `wg show`.
+                          pattern: ^((25[0-5]|(2[0-4]|1[0-9]|[1-9]|)[0-9])(\.(25[0-5]|(2[0-4]|1[0-9]|[1-9]|)[0-9])){3})(\/([0-9]|[1-2][0-9]|3[0-2]))?$
+                          type: string
+                      required:
+                      - name
+                      - publicKey
+                      type: object
+                    type: array
                 type: object
             required:
             - domain

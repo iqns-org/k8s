@@ -1,0 +1,78 @@
+name: build frontdoor control-plane images
+
+# Pushes to the k8s/frontdoor tree build and publish the ingress-wg-controller
+# and ingress-wg-frontdoor container images to registry.quadra.lan:30080.
+#
+# Runner: `builder` (the mac lane). Go module cache is keyed on go.sum so
+# dependency downloads don't repeat on every commit.
+#
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontdoor/**'
+      - '.forgejo/**'
+  workflow_dispatch:
+
+concurrency:
+  group: frontdoor-build
+  cancel-in-progress: false
+
+jobs:
+  build-test:
+    runs-on: builder
+    timeout-minutes: 15
+    steps:
+      - name: Checkout k8s
+        run: |
+          set -eu
+          git clone --quiet --branch "${GITHUB_REF_NAME:-main}" \
+            "http://forgejo.cicd.svc.cluster.local:3000/$GITHUB_REPOSITORY.git" src
+          cd src
+          echo "building $(git rev-parse --short HEAD)"
+
+      - name: Install Go
+        run: |
+          set -eu
+          arch="$(uname -m)"; case "$arch" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+          wget -q -O /tmp/go.tgz "https://go.dev/dl/go1.23.0.linux-$arch.tar.gz"
+          rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go.tgz
+          export PATH=/usr/local/go/bin:$PATH
+          go version
+
+      - name: Build + vet + test
+        run: |
+          set -eu
+          export PATH=/usr/local/go/bin:$PATH
+          cd src/frontdoor
+          go mod tidy
+          go build ./...
+          go vet ./...
+          go test ./...
+
+      - name: Build container images
+        run: |
+          set -eu
+          cd src/frontdoor
+          docker build -f cmd/ingress-wg-controller/Dockerfile \
+            -t registry.quadra.lan:30080/quadra/ingress-wg-controller:latest \
+            -t registry.quadra.lan:30080/quadra/ingress-wg-controller:${GITHUB_RUN_ID} \
+            .
+          docker build -f cmd/ingress-wg-frontdoor/Dockerfile \
+            -t registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:latest \
+            -t registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:${GITHUB_RUN_ID} \
+            .
+          docker images | grep quadra/ingress-wg
+
+      - name: Push images (main only)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -eu
+          # REGISTRY_TOKEN rides the CONTAINER_REGISTRY_TOKEN Actions secret.
+          echo "${CONTAINER_REGISTRY_TOKEN}" | docker login registry.quadra.lan:30080 \
+            --username quadra-build --password-stdin
+          docker push registry.quadra.lan:30080/quadra/ingress-wg-controller:latest
+          docker push registry.quadra.lan:30080/quadra/ingress-wg-controller:${GITHUB_RUN_ID}
+          docker push registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:latest
+          docker push registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:${GITHUB_RUN_ID}
+          docker logout registry.quadra.lan:30080

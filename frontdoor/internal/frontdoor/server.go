@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"quadra.iq/k8s/frontdoor/internal/heartbeat"
+	"quadra.iq/k8s/frontdoor/internal/peer"
 )
 
 // shutdownTimeout bounds graceful shutdown of the HTTP server.
@@ -87,6 +88,14 @@ type Config struct {
 	// interim membership signal until WireGuard peer identity verification
 	// lands (see isMeshClient).
 	TrustedCIDRs []*net.IPNet
+
+	// PeerVerification selects how the edge decides mesh membership
+	// ("cidr" or "wireguard").
+	PeerVerification string
+
+	// TrustedPeers are the WireGuard peers trusted when
+	// PeerVerification=wireguard.
+	TrustedPeers []peer.TrustedPeer
 
 	// SpeedtestPublic opens the speed-test endpoints to non-mesh clients.
 	// Default false: the suite is part of the unlocked (in-mesh) experience.
@@ -223,6 +232,7 @@ type Server struct {
 	tplUnlocked  *template.Template
 	tplSpeedtest *template.Template
 	mux          http.Handler // prebuilt route table (see Handler)
+	peerVerifier peer.Verifier
 	logger       *slog.Logger
 }
 
@@ -255,6 +265,17 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	if s.tplSpeedtest, err = template.New("speedtest").Parse(speedtestPage); err != nil {
 		return nil, fmt.Errorf("frontdoor: parsing speedtest page: %w", err)
 	}
+
+	mode := peer.Mode(cfg.PeerVerification)
+	if mode == "" {
+		mode = peer.ModeCIDR
+	}
+	verifier, err := peer.Build(mode, cfg.TrustedCIDRs, cfg.TrustedPeers)
+	if err != nil {
+		return nil, fmt.Errorf("frontdoor: building peer verifier: %w", err)
+	}
+	s.peerVerifier = verifier
+
 	s.mux = s.buildMux()
 	return s, nil
 }
@@ -436,28 +457,16 @@ func (s *Server) pageData() pageData {
 	}
 }
 
-// isMeshClient decides whether a request comes from a trusted client inside
-// the WireGuard mesh.
-//
-// TODO(control-plane): verify WireGuard peer identity (the peer public key
-// presented during the handshake) instead of relying on source networks.
-// The controller will push the trusted peer list once the frontdoor joins
-// the mesh; TrustedCIDRs remain as a fallback for clients behind NAT.
+// isMeshClient decides whether a request comes from a trusted peer inside
+// the WireGuard mesh, using the verifier built at startup (CIDR interim or
+// WireGuard peer-identity).
 func (s *Server) isMeshClient(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	trusted, _, err := s.peerVerifier.Verify(r)
 	if err != nil {
+		s.logger.Warn("peer verification failed", "err", err)
 		return false
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	for _, network := range s.cfg.TrustedCIDRs {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return trusted
 }
 
 func (s *Server) render(w http.ResponseWriter, tpl *template.Template, data pageData) {

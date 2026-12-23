@@ -221,9 +221,24 @@ func (v *WireGuardVerifier) verifyWith(r *http.Request, wgShow func(string) (map
 	return true, trusted.Name, nil
 }
 
-// remoteIP extracts the client IP from an HTTP request, handling the common
-// case of RemoteAddr being "ip:port".
+// remoteIP extracts the client IP from an HTTP request, checking
+// X-Forwarded-For and X-Real-IP first (for deployments behind a reverse proxy
+// like nginx), then falling back to r.RemoteAddr.
 func remoteIP(r *http.Request) net.IP {
+	// Check X-Forwarded-For first (may contain a chain: client, proxy1, proxy2)
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// Take the leftmost (original client) IP
+		parts := strings.Split(xff, ",")
+		if ip := net.ParseIP(strings.TrimSpace(parts[0])); ip != nil {
+			return ip
+		}
+	}
+	// Check X-Real-IP
+	if xri := r.Header.Get("X-Real-IP"); xri != "" {
+		if ip := net.ParseIP(strings.TrimSpace(xri)); ip != nil {
+			return ip
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr

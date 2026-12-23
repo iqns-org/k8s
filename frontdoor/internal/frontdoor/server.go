@@ -306,12 +306,17 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	return s, nil
 }
 
+// version is set at build time via -ldflags.
+var version = "dev"
+
 // buildMux constructs the route table once at startup.
 func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleHome)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, `{"status":"ok","version":"%s","domain":"%s"}`, version, s.cfg.Domain)
 	})
 	mux.HandleFunc("GET /heartbeat", s.handleHeartbeat)
 	mux.HandleFunc("GET /speedtest", s.handleSpeedtestPage)

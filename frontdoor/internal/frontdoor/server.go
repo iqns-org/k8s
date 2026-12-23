@@ -75,10 +75,17 @@ type Config struct {
 	Domain string
 
 	// Branding fields passed through to the pages.
-	BrandName string
-	Caption   string
-	Color     string
-	LogoURL   string
+	BrandName   string
+	Caption     string
+	LogoURL     string
+
+	// Colors (all CSS hex values). Accent is the primary brand color.
+	// Bg, Border, Highlight, Text allow full per-tenant theming.
+	AccentColor  string
+	BgColor      string
+	BorderColor  string
+	HighlightColor string
+	TextColor    string
 
 	// RedirectURL, when set, receives trusted in-mesh clients instead of
 	// rendering the unlocked page.
@@ -107,10 +114,15 @@ type Config struct {
 }
 
 type pageData struct {
-	Domain    string
-	BrandName string
-	Caption   string
-	LogoURL   string
+	Domain       string
+	BrandName    string
+	Caption      string
+	LogoURL      string
+	AccentColor  string
+	BgColor      string
+	BorderColor  string
+	HighlightColor string
+	TextColor    string
 }
 
 const lockedPage = `<!doctype html>
@@ -118,15 +130,24 @@ const lockedPage = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="10">
 <title>{{.BrandName}}</title>
 <style>
-:root { --accent: {{$.Color}}; }
+:root {
+  --accent: {{$.AccentColor}};
+  --bg: {{$.BgColor}};
+  --border: {{$.BorderColor}};
+  --highlight: {{$.HighlightColor}};
+  --text: {{$.TextColor}};
+  --text-muted: #9aa3b2;
+}
 * { box-sizing: border-box; margin: 0; }
-body { font-family: system-ui, sans-serif; background: #0b0e14; color: #e6e9ef; min-height: 100vh; display: grid; place-items: center; }
-.card { text-align: center; padding: 3rem 2rem; background: #11151f; border-top: 4px solid var(--accent); border-radius: 8px; max-width: 34rem; }
+body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; display: grid; place-items: center; }
+.card { text-align: center; padding: 3rem 2rem; background: var(--border); border-top: 4px solid var(--accent); border-radius: 8px; max-width: 34rem; }
 h1 { font-size: 2rem; overflow-wrap: anywhere; }
-.caption { color: #9aa3b2; margin-top: .75rem; }
+.caption { color: var(--text-muted); margin-top: .75rem; }
 .badge { display: inline-block; margin-top: 1.5rem; padding: .35rem .9rem; border: 1px solid var(--accent); border-radius: 999px; color: var(--accent); font-size: .85rem; letter-spacing: .04em; }
+.refresh { margin-top: 1rem; font-size: .75rem; color: var(--text-muted); }
 .logo { height: 48px; margin-bottom: 1rem; }
 </style>
 </head>
@@ -136,6 +157,7 @@ h1 { font-size: 2rem; overflow-wrap: anywhere; }
 <h1>{{.BrandName}}</h1>
 {{- if .Caption }}<p class="caption">{{.Caption}}</p>{{ end }}
 <p class="badge">Locked &mdash; join the mesh to unlock</p>
+<p class="refresh">Refreshing every 10s &hellip;</p>
 </main>
 </body>
 </html>`
@@ -145,15 +167,24 @@ const unlockedPage = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="10">
 <title>{{.BrandName}}</title>
 <style>
-:root { --accent: #22c55e; }
+:root {
+  --accent: {{$.AccentColor}};
+  --bg: {{$.BgColor}};
+  --border: {{$.BorderColor}};
+  --highlight: {{$.HighlightColor}};
+  --text: {{$.TextColor}};
+  --text-muted: #9aa3b2;
+}
 * { box-sizing: border-box; margin: 0; }
-body { font-family: system-ui, sans-serif; background: #0b0e14; color: #e6e9ef; min-height: 100vh; display: grid; place-items: center; }
-.card { text-align: center; padding: 3rem 2rem; background: #11151f; border-top: 4px solid var(--accent); border-radius: 8px; max-width: 34rem; }
+body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; display: grid; place-items: center; }
+.card { text-align: center; padding: 3rem 2rem; background: var(--border); border-top: 4px solid var(--highlight); border-radius: 8px; max-width: 34rem; }
 h1 { font-size: 2rem; overflow-wrap: anywhere; }
-.caption { color: #9aa3b2; margin-top: .75rem; }
-.badge { display: inline-block; margin-top: 1.5rem; padding: .35rem .9rem; border: 1px solid var(--accent); border-radius: 999px; color: var(--accent); font-size: .85rem; letter-spacing: .04em; }
+.caption { color: var(--text-muted); margin-top: .75rem; }
+.badge { display: inline-block; margin-top: 1.5rem; padding: .35rem .9rem; border: 1px solid var(--highlight); border-radius: 999px; color: var(--highlight); font-size: .85rem; letter-spacing: .04em; }
+.refresh { margin-top: 1rem; font-size: .75rem; color: var(--text-muted); }
 .logo { height: 48px; margin-bottom: 1rem; }
 </style>
 </head>
@@ -163,6 +194,7 @@ h1 { font-size: 2rem; overflow-wrap: anywhere; }
 <h1>{{.BrandName}}</h1>
 {{- if .Caption }}<p class="caption">{{.Caption}}</p>{{ end }}
 <p class="badge">Unlocked &mdash; you are inside the mesh</p>
+<p class="refresh">Refreshing every 10s &hellip;</p>
 </main>
 </body>
 </html>`
@@ -227,7 +259,6 @@ async function run() {
 // Server is the HTTP front door for a single Frontdoor resource.
 type Server struct {
 	cfg          Config
-	color        string
 	tplLocked    *template.Template
 	tplUnlocked  *template.Template
 	tplSpeedtest *template.Template
@@ -247,14 +278,23 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	if cfg.BrandName == "" {
 		return nil, errors.New("frontdoor: brand name or domain is required")
 	}
-	if cfg.Color == "" {
-		cfg.Color = "#38bdf8"
+	if cfg.AccentColor == "" {
+		cfg.AccentColor = "#38bdf8"
 	}
-	if !colorPattern.MatchString(cfg.Color) {
-		return nil, fmt.Errorf("frontdoor: invalid accent color %q", cfg.Color)
+	if cfg.BgColor == "" {
+		cfg.BgColor = "#0b0e14"
+	}
+	if cfg.BorderColor == "" {
+		cfg.BorderColor = "#334155"
+	}
+	if cfg.HighlightColor == "" {
+		cfg.HighlightColor = "#0f766e"
+	}
+	if cfg.TextColor == "" {
+		cfg.TextColor = "#e6e9ef"
 	}
 
-	s := &Server{cfg: cfg, color: cfg.Color, logger: logger}
+	s := &Server{cfg: cfg, logger: logger}
 	var err error
 	if s.tplLocked, err = template.New("locked").Parse(lockedPage); err != nil {
 		return nil, fmt.Errorf("frontdoor: parsing locked page: %w", err)
@@ -450,10 +490,15 @@ func (s *Server) allowSpeedtest(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) pageData() pageData {
 	return pageData{
-		Domain:    s.cfg.Domain,
-		BrandName: s.cfg.BrandName,
-		Caption:   s.cfg.Caption,
-		LogoURL:   s.cfg.LogoURL,
+		Domain:         s.cfg.Domain,
+		BrandName:      s.cfg.BrandName,
+		Caption:        s.cfg.Caption,
+		LogoURL:        s.cfg.LogoURL,
+		AccentColor:    s.cfg.AccentColor,
+		BgColor:        s.cfg.BgColor,
+		BorderColor:    s.cfg.BorderColor,
+		HighlightColor: s.cfg.HighlightColor,
+		TextColor:      s.cfg.TextColor,
 	}
 }
 
@@ -471,13 +516,7 @@ func (s *Server) isMeshClient(r *http.Request) bool {
 
 func (s *Server) render(w http.ResponseWriter, tpl *template.Template, data pageData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	// Pass the accent color separately so templates stay simple; it is
-	// already validated against colorPattern.
-	view := struct {
-		pageData
-		Color string
-	}{data, s.color}
-	if err := tpl.Execute(w, view); err != nil {
+	if err := tpl.Execute(w, data); err != nil {
 		s.logger.Error("rendering page", "err", err)
 	}
 }

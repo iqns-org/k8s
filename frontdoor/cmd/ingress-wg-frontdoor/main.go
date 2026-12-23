@@ -65,7 +65,11 @@ func main() {
 		domain      = flag.String("domain", "", "Flag mode: public hostname this frontdoor answers on.")
 		brandName   = flag.String("brand-name", "", "Flag mode: brand name shown on the home pages (defaults to -domain).")
 		caption     = flag.String("caption", "", "Flag mode: tagline rendered under the brand name.")
-		color       = flag.String("color", "", "Flag mode: accent color as hex, e.g. #0f766e.")
+		accentColor = flag.String("accent-color", "", "Flag mode: accent color as hex, e.g. #0f766e.")
+		bgColor     = flag.String("bg-color", "", "Flag mode: background color as hex.")
+		borderColor = flag.String("border-color", "", "Flag mode: card border color as hex.")
+		highlightColor = flag.String("highlight-color", "", "Flag mode: highlight/accent color as hex.")
+		textColor   = flag.String("text-color", "", "Flag mode: text color as hex.")
 		logoURL     = flag.String("logo-url", "", "Flag mode: optional logo image URL.")
 		redirectURL = flag.String("redirect-url", "", "Flag mode: in-mesh URL trusted clients are redirected to.")
 	)
@@ -101,14 +105,18 @@ func main() {
 	}
 
 	cfg := frontdoor.Config{
-		Domain:                  *domain,
-		BrandName:               *brandName,
-		Caption:                 *caption,
-		Color:                   *color,
-		LogoURL:                 *logoURL,
-		RedirectURL:             *redirectURL,
-		TrustedCIDRs:            trusted,
-		SpeedtestPublic:         *speedtestPublic,
+		Domain:             *domain,
+		BrandName:          *brandName,
+		Caption:            *caption,
+		AccentColor:        *accentColor,
+		BgColor:            *bgColor,
+		BorderColor:        *borderColor,
+		HighlightColor:     *highlightColor,
+		TextColor:          *textColor,
+		LogoURL:            *logoURL,
+		RedirectURL:        *redirectURL,
+		TrustedCIDRs:       trusted,
+		SpeedtestPublic:    *speedtestPublic,
 		SpeedtestMaxUploadBytes: int64(*speedtestMaxUploadMB) << 20,
 	}
 	server, err := frontdoor.NewServer(cfg, logger)
@@ -207,11 +215,15 @@ func (r *crSync) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, 
 	}
 
 	cfg := frontdoor.Config{
-		Domain:    fd.Spec.Domain,
-		BrandName: fd.Spec.Branding.BrandName,
-		Caption:   fd.Spec.Branding.Caption,
-		Color:     fd.Spec.Branding.Color,
-		LogoURL:   fd.Spec.Branding.LogoURL,
+		Domain:             fd.Spec.Domain,
+		BrandName:          fd.Spec.Branding.BrandName,
+		Caption:            fd.Spec.Branding.Caption,
+		AccentColor:        fd.Spec.Branding.Color,
+		BgColor:            "",
+		BorderColor:        "",
+		HighlightColor:     "",
+		TextColor:          "",
+		LogoURL:            fd.Spec.Branding.LogoURL,
 	}
 	if fd.Spec.Mesh != nil {
 		cfg.RedirectURL = fd.Spec.Mesh.RedirectURL

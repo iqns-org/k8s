@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -33,11 +32,6 @@ import (
 
 // shutdownTimeout bounds graceful shutdown of the HTTP server.
 const shutdownTimeout = 10 * time.Second
-
-// colorPattern guards the accent color interpolated into page CSS. The CRD
-// validates this too; the edge re-checks because it may run on config it
-// does not fully trust (e.g. pushed by the controller).
-var colorPattern = regexp.MustCompile(`^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$`)
 
 // Speed-test sizing defaults.
 const (
@@ -146,8 +140,6 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 .card { text-align: center; padding: 3rem 2rem; background: var(--border); border-top: 4px solid var(--accent); border-radius: 8px; max-width: 34rem; }
 h1 { font-size: 2rem; overflow-wrap: anywhere; }
 .caption { color: var(--text-muted); margin-top: .75rem; }
-.badge { display: inline-block; margin-top: 1.5rem; padding: .35rem .9rem; border: 1px solid var(--accent); border-radius: 999px; color: var(--accent); font-size: .85rem; letter-spacing: .04em; }
-.refresh { margin-top: 1rem; font-size: .75rem; color: var(--text-muted); }
 .logo { height: 48px; margin-bottom: 1rem; }
 </style>
 </head>
@@ -156,8 +148,6 @@ h1 { font-size: 2rem; overflow-wrap: anywhere; }
 {{- if .LogoURL }}<img class="logo" src="{{.LogoURL}}" alt="">{{ end }}
 <h1>{{.BrandName}}</h1>
 {{- if .Caption }}<p class="caption">{{.Caption}}</p>{{ end }}
-<p class="badge">Locked &mdash; join the mesh to unlock</p>
-<p class="refresh">Refreshing every 10s &hellip;</p>
 </main>
 </body>
 </html>`
@@ -183,8 +173,6 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 .card { text-align: center; padding: 3rem 2rem; background: var(--border); border-top: 4px solid var(--highlight); border-radius: 8px; max-width: 34rem; }
 h1 { font-size: 2rem; overflow-wrap: anywhere; }
 .caption { color: var(--text-muted); margin-top: .75rem; }
-.badge { display: inline-block; margin-top: 1.5rem; padding: .35rem .9rem; border: 1px solid var(--highlight); border-radius: 999px; color: var(--highlight); font-size: .85rem; letter-spacing: .04em; }
-.refresh { margin-top: 1rem; font-size: .75rem; color: var(--text-muted); }
 .logo { height: 48px; margin-bottom: 1rem; }
 </style>
 </head>
@@ -193,8 +181,6 @@ h1 { font-size: 2rem; overflow-wrap: anywhere; }
 {{- if .LogoURL }}<img class="logo" src="{{.LogoURL}}" alt="">{{ end }}
 <h1>{{.BrandName}}</h1>
 {{- if .Caption }}<p class="caption">{{.Caption}}</p>{{ end }}
-<p class="badge">Unlocked &mdash; you are inside the mesh</p>
-<p class="refresh">Refreshing every 10s &hellip;</p>
 </main>
 </body>
 </html>`

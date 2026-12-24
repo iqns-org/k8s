@@ -33,7 +33,7 @@ func TestStoreRoutesByExactHost(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"Quadra Mesh", "Locked"} {
+	for _, want := range []string{"Quadra Mesh", lockedMarker} {
 		if !contains(body, want) {
 			t.Errorf("response missing %q", want)
 		}

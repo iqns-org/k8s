@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -69,17 +70,17 @@ type Config struct {
 	Domain string
 
 	// Branding fields passed through to the pages.
-	BrandName   string
-	Caption     string
-	LogoURL     string
+	BrandName string
+	Caption   string
+	LogoURL   string
 
 	// Colors (all CSS hex values). Accent is the primary brand color.
 	// Bg, Border, Highlight, Text allow full per-tenant theming.
-	AccentColor  string
-	BgColor      string
-	BorderColor  string
+	AccentColor    string
+	BgColor        string
+	BorderColor    string
 	HighlightColor string
-	TextColor    string
+	TextColor      string
 
 	// RedirectURL, when set, receives trusted in-mesh clients instead of
 	// rendering the unlocked page.
@@ -108,15 +109,15 @@ type Config struct {
 }
 
 type pageData struct {
-	Domain       string
-	BrandName    string
-	Caption      string
-	LogoURL      string
-	AccentColor  string
-	BgColor      string
-	BorderColor  string
+	Domain         string
+	BrandName      string
+	Caption        string
+	LogoURL        string
+	AccentColor    string
+	BgColor        string
+	BorderColor    string
 	HighlightColor string
-	TextColor    string
+	TextColor      string
 }
 
 const lockedPage = `<!doctype html>
@@ -279,6 +280,23 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	if cfg.TextColor == "" {
 		cfg.TextColor = "#e6e9ef"
 	}
+	// Color validation (the contract TestInvalidColorRejected has always
+	// claimed; the theming refactor left it unimplemented — invalid branding
+	// died as broken CSS instead of a loud boot error). House law: authoring
+	// lies die at load. #rgb / #rrggbb / #rrggbbaa only. Fixed order so the
+	// reported field is deterministic.
+	for _, c := range []struct {
+		name string
+		v    string
+	}{
+		{"accent", cfg.AccentColor}, {"bg", cfg.BgColor},
+		{"border", cfg.BorderColor}, {"highlight", cfg.HighlightColor},
+		{"text", cfg.TextColor},
+	} {
+		if err := validHexColor(c.v); err != nil {
+			return nil, fmt.Errorf("frontdoor: %s color: %w", c.name, err)
+		}
+	}
 
 	s := &Server{cfg: cfg, logger: logger}
 	var err error
@@ -308,6 +326,19 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 
 // version is set at build time via -ldflags.
 var version = "dev"
+
+// hexColorRe accepts CSS hex colors: #rgb, #rrggbb, #rrggbbaa.
+var hexColorRe = regexp.MustCompile(`^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
+
+func validHexColor(s string) error {
+	if s == "" {
+		return nil // defaults already applied upstream; empty never reaches here rejected
+	}
+	if !hexColorRe.MatchString(s) {
+		return fmt.Errorf("%q is not a CSS hex color (want #rgb, #rrggbb or #rrggbbaa)", s)
+	}
+	return nil
+}
 
 // buildMux constructs the route table once at startup.
 func (s *Server) buildMux() http.Handler {

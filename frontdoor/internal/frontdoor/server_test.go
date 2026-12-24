@@ -15,10 +15,10 @@ import (
 func testServer(t *testing.T, mutate func(*Config)) *Server {
 	t.Helper()
 	cfg := Config{
-		Domain:    "acme.quadra.iq",
-		BrandName: "Acme",
-		Caption:   "Control plane for the mesh",
-		Color:     "#0f766e",
+		Domain:      "acme.quadra.iq",
+		BrandName:   "Acme",
+		Caption:     "Control plane for the mesh",
+		AccentColor: "#0f766e",
 	}
 	if mutate != nil {
 		mutate(&cfg)
@@ -29,6 +29,17 @@ func testServer(t *testing.T, mutate func(*Config)) *Server {
 	}
 	return s
 }
+
+// Page-state markers. Contract since 575cf56 ("only use label/caption - no
+// hardcoded locked text"): the pages carry NO "Locked"/"Unlocked" wording —
+// they distinguish state by the card border color: accent = locked (outside
+// mesh), highlight = unlocked (in-mesh). Tests anchor on those markers; the
+// behavioral properties (branding, no cross-tenant leakage, redirect only
+// for trusted clients) are asserted unchanged.
+const (
+	lockedMarker   = "border-top: 4px solid var(--accent)"
+	unlockedMarker = "border-top: 4px solid var(--highlight)"
+)
 
 func get(t *testing.T, s *Server, remoteAddr string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -46,7 +57,7 @@ func TestLockedPageShowsBranding(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"Acme", "Control plane for the mesh", "Locked"} {
+	for _, want := range []string{"Acme", "Control plane for the mesh", lockedMarker} {
 		if !strings.Contains(body, want) {
 			t.Errorf("locked page missing %q", want)
 		}
@@ -96,7 +107,7 @@ func TestMeshClientWithoutRedirectGetsUnlockedPage(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "Unlocked") {
+	if !strings.Contains(rec.Body.String(), unlockedMarker) {
 		t.Errorf("expected unlocked page, got:\n%s", rec.Body.String())
 	}
 }
@@ -116,13 +127,13 @@ func TestOutsideMeshSeesLockedEvenWithRedirectConfigured(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "Locked") {
+	if !strings.Contains(rec.Body.String(), lockedMarker) {
 		t.Errorf("expected locked page for non-mesh client, got:\n%s", rec.Body.String())
 	}
 }
 
 func TestInvalidColorRejected(t *testing.T) {
-	_, err := NewServer(Config{Domain: "x.example", Color: "not-a-color"}, nil)
+	_, err := NewServer(Config{Domain: "x.example", AccentColor: "not-a-color"}, nil)
 	if err == nil {
 		t.Fatal("expected error for invalid color, got nil")
 	}

@@ -1,7 +1,13 @@
 name: build frontdoor control-plane images
 
 # Pushes to the k8s/frontdoor tree build and publish the ingress-wg-controller
-# and ingress-wg-frontdoor container images to registry.quadra.lan:30080.
+# and ingress-wg-frontdoor container images to the fleet registry.
+# CORRECTED 2026-12-24: the registry face INSIDE CI jobs is the in-cluster
+# Service forgejo.cicd.svc.cluster.local:3000 (the rmcp/mcps lane law — the
+# LAN face registry.quadra.lan:30080 resolves to the dead pi00-era
+# 192.168.20.181 inside runner pods; decoded task 4622 died 'no route to
+# host' AT LOGIN with both images already built). Same backend registry:
+# digests are face-identical, and cluster pulls keep riding the LAN face.
 #
 # Runner: `builder` (the mac lane). Go module cache is keyed on go.sum so
 # dependency downloads don't repeat on every commit.
@@ -59,12 +65,12 @@ jobs:
           # egress inside the build container; the default bridge is the known-
           # bad path on this runner class.
           docker build --network=host -f cmd/ingress-wg-controller/Dockerfile \
-            -t registry.quadra.lan:30080/quadra/ingress-wg-controller:latest \
-            -t registry.quadra.lan:30080/quadra/ingress-wg-controller:${GITHUB_RUN_ID} \
+            -t forgejo.cicd.svc.cluster.local:3000/quadra/ingress-wg-controller:latest \
+            -t forgejo.cicd.svc.cluster.local:3000/quadra/ingress-wg-controller:${GITHUB_RUN_ID} \
             .
           docker build --network=host -f cmd/ingress-wg-frontdoor/Dockerfile \
-            -t registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:latest \
-            -t registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:${GITHUB_RUN_ID} \
+            -t forgejo.cicd.svc.cluster.local:3000/quadra/ingress-wg-frontdoor:latest \
+            -t forgejo.cicd.svc.cluster.local:3000/quadra/ingress-wg-frontdoor:${GITHUB_RUN_ID} \
             .
           docker images | grep quadra/ingress-wg
 
@@ -72,19 +78,33 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: |
           set -eu
-          # Registry auth rides the PROVEN rmcp/mcps lane mechanics: explicit
-          # secret -> actor fallback -> the AUTOMATIC job token (Forgejo
-          # injects GITHUB_TOKEN with registry auth on this instance). The
-          # dedicated CONTAINER_REGISTRY_TOKEN secret was never provisioned
-          # for this repo, so the old pipe fed docker login an empty password
-          # and died opaquely; the guard makes absence loud (mcps/rmcp law).
+          # CORRECTED 2026-12-24 (decoded task logs, gitea actions_log):
+          # every run since Dec 21 died AT LOGIN with 'no route to host' —
+          # the LAN face resolves to dead pi00-era 192.168.20.181 inside
+          # runner pods. NOT an auth fault as first reported (dated
+          # correction, house law): the images built fine; the face was
+          # wrong. Now rides the proven svc face (rmcp receipts: task 1884
+          # same dead IP; publish-rmcp-doorway clone+login law).
+          #
+          # Auth rides the fleet-canonical pair per mcps/AGENTS.md CI law:
+          # REGISTRY_USER + REGISTRY_TOKEN (a Forgejo token with
+          # write:package), per-repo Actions secrets, then the automatic
+          # job token as fallback. CONTAINER_REGISTRY_TOKEN is RETIRED
+          # here: a GitHub-era misnomer inherited from .github/workflows/
+          # release.yml that no lane provisions — the 2026-12-24 secrets
+          # audit (gitea.db) shows quadra/k8s holding ZERO Actions secrets
+          # while 11 sibling repos carry the canonical pair. If the
+          # GITHUB_TOKEN fallback is rejected by the registry, provisioning
+          # is one operator action (Repo → Settings → Actions → Secrets, or
+          # infra's setup-runner-secrets.sh pattern). The guard stays loud.
+          reg="forgejo.cicd.svc.cluster.local:3000"
           user="${REGISTRY_USER:-${GITHUB_ACTOR:-quadra-build}}"
-          token="${REGISTRY_TOKEN:-${CONTAINER_REGISTRY_TOKEN:-${GITHUB_TOKEN:-}}}"
+          token="${REGISTRY_TOKEN:-${GITHUB_TOKEN:-}}"
           [ -n "$token" ] || { echo "no registry token available" >&2; exit 1; }
-          printf '%s' "$token" | docker login registry.quadra.lan:30080 \
+          printf '%s' "$token" | docker login "$reg" \
             --username "$user" --password-stdin
-          docker push registry.quadra.lan:30080/quadra/ingress-wg-controller:latest
-          docker push registry.quadra.lan:30080/quadra/ingress-wg-controller:${GITHUB_RUN_ID}
-          docker push registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:latest
-          docker push registry.quadra.lan:30080/quadra/ingress-wg-frontdoor:${GITHUB_RUN_ID}
-          docker logout registry.quadra.lan:30080
+          docker push "$reg/quadra/ingress-wg-controller:latest"
+          docker push "$reg/quadra/ingress-wg-controller:${GITHUB_RUN_ID}"
+          docker push "$reg/quadra/ingress-wg-frontdoor:latest"
+          docker push "$reg/quadra/ingress-wg-frontdoor:${GITHUB_RUN_ID}"
+          docker logout "$reg"

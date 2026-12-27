@@ -76,6 +76,14 @@ jobs:
 
       - name: Push images (main only)
         if: github.ref == 'refs/heads/main'
+        env:
+          # CORRECTED 2026-12-27: the step never mapped the repo secrets into
+          # its environment — ${REGISTRY_TOKEN:-...} silently fell through to
+          # the automatic GITHUB_TOKEN, which logs in fine and then dies on
+          # push with `unauthorized: reqPackageAccess` (runs 4176/4184/4191
+          # receipt). The secrets were seeded all along; this is the wiring.
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
           set -eu
           # CORRECTED 2026-12-24 (decoded task logs, gitea actions_log):

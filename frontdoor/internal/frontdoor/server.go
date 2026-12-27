@@ -23,6 +23,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -86,8 +88,23 @@ type Config struct {
 	TextColor      string
 
 	// RedirectURL, when set, receives trusted in-mesh clients instead of
-	// rendering the unlocked page.
+	// rendering the unlocked page. Superseded by ProxyUpstream when both
+	// are set (proxy mode keeps the browser on the public door).
 	RedirectURL string
+
+	// ProxyUpstream, when set (an http:// URL dialable over the wg tunnel,
+	// e.g. http://10.88.0.1), makes allowed requests REVERSE-PROXIED to the
+	// internal terminus instead of 302-redirected: the end user only ever
+	// sees the public *.quadra.cafe origin with its Let's Encrypt cert — no
+	// fleet-CA trust needed on client devices. The hop rides inside wg0
+	// (wire-encrypted), hence plain http upstream is the chosen posture.
+	ProxyUpstream string
+
+	// ProxyHost is the Host header sent upstream (the tenant's internal
+	// name, e.g. trainways.quadra.lan) so the internal nginx picks the right
+	// vhost even though we dial a tunnel IP. Defaults to the upstream URL's
+	// host.
+	ProxyHost string
 
 	// LaneTenant is the tenant namespace this door serves, used for per-lane
 	// authorization when LanesPath is set. Empty → derived from Domain's first
@@ -270,6 +287,8 @@ type Server struct {
 	lanesActive bool                 // lane map loaded → identity-chain authz on
 	laneTenant  string               // tenant namespace this door serves
 	lanesByName map[string]LaneEntry // verified peer name → declaration
+
+	proxy *httputil.ReverseProxy // nil → redirect/unlocked-page mode
 }
 
 // LaneEntry is one peer's lane declaration (git intent, synced to the gateway
@@ -416,6 +435,34 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	}
 	s.peerVerifier = verifier
 
+	if cfg.ProxyUpstream != "" {
+		u, uerr := url.Parse(cfg.ProxyUpstream)
+		if uerr != nil || u.Scheme != "http" || u.Host == "" {
+			return nil, fmt.Errorf("frontdoor: --proxy-upstream must be an http:// URL (the tunnel already encrypts the hop): %q", cfg.ProxyUpstream)
+		}
+		host := cfg.ProxyHost
+		if host == "" {
+			host = u.Hostname()
+		}
+		rp := &httputil.ReverseProxy{
+			// Stream byte-for-byte; dashboards and websockets alike.
+			FlushInterval: -1,
+			Director: func(r *http.Request) {
+				r.URL.Scheme = u.Scheme
+				r.URL.Host = u.Host
+				// Internal vhost selection happens on this header, not the
+				// dial target (we point at a tunnel IP). The PUBLIC origin
+				// travels on X-Forwarded-Host so apps generating absolute
+				// links keep the browser on the LE-cert door.
+				publicHost := r.Host
+				r.Host = host
+				r.Header.Set("X-Forwarded-Host", publicHost)
+			},
+		}
+		s.proxy = rp
+		logger.Info("frontdoor proxy mode armed", "upstream", cfg.ProxyUpstream, "host", host)
+	}
+
 	s.mux = s.buildMux()
 	return s, nil
 }
@@ -480,6 +527,13 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.logger.Info("frontdoor.decision", "outcome", "allow",
 			"door", s.cfg.Domain, "peer", peerName)
+		if s.proxy != nil {
+			// Public door, private body: reverse-proxy to the internal
+			// terminus over the tunnel; the browser never leaves the
+			// LE-cert origin.
+			s.proxy.ServeHTTP(w, r)
+			return
+		}
 		if s.cfg.RedirectURL != "" {
 			http.Redirect(w, r, s.cfg.RedirectURL, http.StatusFound)
 			return

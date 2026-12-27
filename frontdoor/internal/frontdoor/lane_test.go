@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,5 +136,55 @@ func TestLoadLanesMalformedRejected(t *testing.T) {
 	_, _, err := loadLanes(p)
 	if err == nil {
 		t.Fatalf("entry missing publicKey/namespaces must fail loudly")
+	}
+}
+
+// TestProxyModeServesInternalTerminus: with ProxyUpstream armed, an allowed
+// request is reverse-proxied (browser stays on the public LE origin) even
+// when RedirectURL is also set — proxy supersedes redirect.
+func TestProxyModeServesInternalTerminus(t *testing.T) {
+	var gotHost, gotXFH string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		gotXFH = r.Header.Get("X-Forwarded-Host")
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("internal-body"))
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		Domain:           "trainways.quadra.cafe",
+		RedirectURL:      "https://quadra.lan", // must be superseded by the proxy
+		LanesPath:        writeLanesFile(t, map[string]any{"version": 1, "peers": []LaneEntry{{Name: "trainways/jace", PublicKey: laneKeyJace, Namespaces: []string{laneTenantOwn}}}}),
+		PeerVerification: "cidr",
+		TrustedCIDRs:     []*net.IPNet{{IP: net.ParseIP("10.88.0.0"), Mask: net.CIDRMask(24, 32)}},
+		ProxyUpstream:    upstream.URL,
+		ProxyHost:        "trainways.quadra.lan",
+	}
+	s, err := NewServer(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	s.peerVerifier = fakeLaneVerifier{trusted: true, name: "trainways/jace"}
+
+	rec := get(t, s, "10.88.0.31:9999")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200 proxied, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "internal-body") {
+		t.Fatalf("upstream body not carried through: %q", rec.Body.String())
+	}
+	if gotHost != "trainways.quadra.lan" {
+		t.Fatalf("upstream Host = %q, want internal vhost name", gotHost)
+	}
+	if gotXFH != "example.com" {
+		t.Fatalf("X-Forwarded-Host = %q, want public origin", gotXFH)
+	}
+}
+
+func TestProxyUpstreamMustBeHTTP(t *testing.T) {
+	cfg := Config{Domain: "trainways.quadra.cafe", ProxyUpstream: "https://10.88.0.1"}
+	if _, err := NewServer(cfg, nil); err == nil {
+		t.Fatal("non-http upstream must be rejected (tunnel posture is explicit)")
 	}
 }

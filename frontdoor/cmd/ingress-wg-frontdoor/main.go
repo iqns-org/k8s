@@ -74,6 +74,8 @@ func main() {
 		redirectURL    = flag.String("redirect-url", "", "Flag mode: in-mesh URL trusted clients are redirected to.")
 		lanesPath      = flag.String("lanes-path", "", "Flag mode: path to the lane map JSON (identity-chain authz; upgrades peer verification to wireguard).")
 		laneTenant     = flag.String("lane-tenant", "", "Flag mode: tenant namespace this door serves (defaults to -domain's first label).")
+		proxyUpstream  = flag.String("proxy-upstream", "", "Flag mode: http:// URL (dialable over the wg tunnel) that allowed requests are reverse-proxied to; supersedes -redirect-url.")
+		proxyHost      = flag.String("proxy-host", "", "Flag mode: Host header sent upstream (tenant internal name) so the internal vhost matches; defaults to the upstream URL host.")
 	)
 	flag.Parse()
 
@@ -119,6 +121,8 @@ func main() {
 		RedirectURL:             *redirectURL,
 		LaneTenant:              *laneTenant,
 		LanesPath:               *lanesPath,
+		ProxyUpstream:           *proxyUpstream,
+		ProxyHost:               *proxyHost,
 		TrustedCIDRs:            trusted,
 		SpeedtestPublic:         *speedtestPublic,
 		SpeedtestMaxUploadBytes: int64(*speedtestMaxUploadMB) << 20,

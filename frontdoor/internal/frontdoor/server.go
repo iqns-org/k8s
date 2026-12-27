@@ -19,11 +19,14 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,6 +88,17 @@ type Config struct {
 	// RedirectURL, when set, receives trusted in-mesh clients instead of
 	// rendering the unlocked page.
 	RedirectURL string
+
+	// LaneTenant is the tenant namespace this door serves, used for per-lane
+	// authorization when LanesPath is set. Empty → derived from Domain's first
+	// label.
+	LaneTenant string
+
+	// LanesPath points at the lane map JSON ({version, peers:[{name, publicKey,
+	// tunnelIP, namespaces, internal}]}). When present and readable it becomes
+	// BOTH the wireguard trust set and the per-door authz table — the identity
+	// chain: WG-decrypted pubkey → lane → door. Absent → legacy CIDR-only unlock.
+	LanesPath string
 
 	// TrustedCIDRs are source networks treated as in-mesh. This is an
 	// interim membership signal until WireGuard peer identity verification
@@ -252,6 +266,56 @@ type Server struct {
 	mux          http.Handler // prebuilt route table (see Handler)
 	peerVerifier peer.Verifier
 	logger       *slog.Logger
+
+	lanesActive bool                 // lane map loaded → identity-chain authz on
+	laneTenant  string               // tenant namespace this door serves
+	lanesByName map[string]LaneEntry // verified peer name → declaration
+}
+
+// LaneEntry is one peer's lane declaration (git intent, synced to the gateway
+// as /etc/frontdoor/lanes.json). Namespaces may contain "*" for admin-layer
+// identities; internal marks the fleet-internal face entitlement (enforced at
+// the quadra.lan terminus lane, not here).
+type LaneEntry struct {
+	Name       string   `json:"name"`
+	PublicKey  string   `json:"publicKey"`
+	TunnelIP   string   `json:"tunnelIP,omitempty"`
+	Namespaces []string `json:"namespaces"`
+	Internal   bool     `json:"internal,omitempty"`
+}
+
+// loadLanes reads the lane map. Accepts either {"version":N,"peers":[...]} or
+// a bare array. A missing file yields found=false: the caller falls back to
+// legacy behavior with a warning rather than failing the edge at boot.
+func loadLanes(path string) ([]LaneEntry, bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var wrapped struct {
+		Version int         `json:"version"`
+		Peers   []LaneEntry `json:"peers"`
+	}
+	if json.Unmarshal(raw, &wrapped) == nil && len(wrapped.Peers) > 0 {
+		return wrapped.Peers, true, validateLanesEntries(wrapped.Peers)
+	}
+	var bare []LaneEntry
+	if json.Unmarshal(raw, &bare) != nil {
+		return nil, false, fmt.Errorf("unparseable lane map")
+	}
+	return bare, true, validateLanesEntries(bare)
+}
+
+func validateLanesEntries(entries []LaneEntry) error {
+	for i, e := range entries {
+		if e.Name == "" || e.PublicKey == "" || len(e.Namespaces) == 0 {
+			return fmt.Errorf("lane #%d: name/publicKey/namespaces required", i)
+		}
+	}
+	return nil
 }
 
 // NewServer validates cfg and compiles the page templates.
@@ -310,6 +374,38 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("frontdoor: parsing speedtest page: %w", err)
 	}
 
+	if cfg.LanesPath != "" {
+		entries, found, lerr := loadLanes(cfg.LanesPath)
+		if lerr != nil {
+			return nil, fmt.Errorf("frontdoor: lanes %s: %w", cfg.LanesPath, lerr)
+		}
+		switch {
+		case !found:
+			logger.Warn("lane map absent — legacy CIDR-only unlock", "path", cfg.LanesPath)
+		default:
+			s.lanesActive = true
+			s.lanesByName = make(map[string]LaneEntry, len(entries))
+			for _, e := range entries {
+				s.lanesByName[e.Name] = e
+			}
+			if cfg.PeerVerification != "wireguard" {
+				logger.Warn("lane map present — peer verification upgraded to the WG identity chain",
+					"from", cfg.PeerVerification)
+				cfg.PeerVerification = string(peer.ModeWireGuard)
+				for _, e := range entries {
+					cfg.TrustedPeers = append(cfg.TrustedPeers, peer.TrustedPeer{
+						Name: e.Name, PublicKey: e.PublicKey, TunnelIP: e.TunnelIP,
+					})
+				}
+			}
+		}
+	}
+	if t := strings.TrimSpace(cfg.LaneTenant); t != "" {
+		s.laneTenant = t
+	} else if h := strings.SplitN(cfg.Domain, ".", 2)[0]; h != "" {
+		s.laneTenant = h
+	}
+
 	mode := peer.Mode(cfg.PeerVerification)
 	if mode == "" {
 		mode = peer.ModeCIDR
@@ -365,15 +461,50 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	data := s.pageData()
 
-	if s.isMeshClient(r) {
+	trusted, peerName, err := s.peerVerifier.Verify(r)
+	switch {
+	case err != nil:
+		s.logger.Warn("frontdoor.decision", "outcome", "locked-verify-error",
+			"door", s.cfg.Domain, "err", err)
+		s.render(w, s.tplLocked, data)
+	case !trusted:
+		s.logger.Info("frontdoor.decision", "outcome", "locked-not-mesh",
+			"door", s.cfg.Domain)
+		s.render(w, s.tplLocked, data)
+	case !s.laneAllows(peerName):
+		// In mesh but not entitled to THIS door: the same locked card (no
+		// invented copy), audited so misconfiguration is visible, not silent.
+		s.logger.Warn("frontdoor.decision", "outcome", "locked-lane",
+			"door", s.cfg.Domain, "peer", peerName, "lane_tenant", s.laneTenant)
+		s.render(w, s.tplLocked, data)
+	default:
+		s.logger.Info("frontdoor.decision", "outcome", "allow",
+			"door", s.cfg.Domain, "peer", peerName)
 		if s.cfg.RedirectURL != "" {
 			http.Redirect(w, r, s.cfg.RedirectURL, http.StatusFound)
 			return
 		}
 		s.render(w, s.tplUnlocked, data)
-		return
 	}
-	s.render(w, s.tplLocked, data)
+}
+
+// laneAllows applies the lane map to a verified peer. Without a lane map the
+// edge keeps its historical whole-mesh unlock (legacy CIDR deployments).
+func (s *Server) laneAllows(peerName string) bool {
+	if !s.lanesActive {
+		return true
+	}
+	entry, ok := s.lanesByName[peerName]
+	if !ok {
+		// Trusted by the verifier but undeclared in the lane map: deny.
+		return false
+	}
+	for _, ns := range entry.Namespaces {
+		if ns == "*" || ns == s.laneTenant {
+			return true
+		}
+	}
+	return false
 }
 
 // handleHeartbeat answers the controller's downlink probes. Deliberately

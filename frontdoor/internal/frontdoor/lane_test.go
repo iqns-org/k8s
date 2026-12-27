@@ -188,3 +188,52 @@ func TestProxyUpstreamMustBeHTTP(t *testing.T) {
 		t.Fatal("non-http upstream must be rejected (tunnel posture is explicit)")
 	}
 }
+
+// TestProxyModeCarriesSPAPath: an allowed public *.cafe request for /ui/
+// is proxied on the same path to the internal *.lan terminus, so both
+// horizons converge on the UX SPA (Host stays the internal vhost, the
+// public origin rides X-Forwarded-Host).
+func TestProxyModeCarriesSPAPath(t *testing.T) {
+	var gotPath, gotHost, gotXFH string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotHost, gotXFH = r.URL.Path, r.Host, r.Header.Get("X-Forwarded-Host")
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("ux-spa-shell"))
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		Domain:           "trainways.quadra.cafe",
+		LanesPath:        writeLanesFile(t, map[string]any{"version": 1, "peers": []LaneEntry{{Name: "trainways/jace", PublicKey: laneKeyJace, Namespaces: []string{laneTenantOwn}}}}),
+		PeerVerification: "cidr",
+		TrustedCIDRs:     []*net.IPNet{{IP: net.ParseIP("10.88.0.0"), Mask: net.CIDRMask(24, 32)}},
+		ProxyUpstream:    upstream.URL,
+		ProxyHost:        "trainways.quadra.lan",
+	}
+	s, err := NewServer(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	s.peerVerifier = fakeLaneVerifier{trusted: true, name: "trainways/jace"}
+
+	req := httptest.NewRequest(http.MethodGet, "/ui/", nil)
+	req.Host = "trainways.quadra.cafe"
+	req.RemoteAddr = "10.88.0.31:9999"
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200 proxied /ui/, got %d", rec.Code)
+	}
+	if gotPath != "/ui/" {
+		t.Fatalf("upstream path = %q, want /ui/", gotPath)
+	}
+	if gotHost != "trainways.quadra.lan" {
+		t.Fatalf("upstream Host = %q, want internal vhost", gotHost)
+	}
+	if gotXFH != "trainways.quadra.cafe" {
+		t.Fatalf("X-Forwarded-Host = %q, want public origin", gotXFH)
+	}
+	if !strings.Contains(rec.Body.String(), "ux-spa-shell") {
+		t.Fatalf("SPA body not carried through: %q", rec.Body.String())
+	}
+}

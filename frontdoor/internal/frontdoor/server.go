@@ -173,6 +173,8 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 h1 { font-size: 2rem; overflow-wrap: anywhere; }
 .caption { color: var(--text-muted); margin-top: .75rem; }
 .logo { height: 48px; margin-bottom: 1rem; }
+a.cta { display: inline-block; margin-top: 1.5rem; padding: .7rem 1.25rem; border-radius: 6px; background: var(--accent); color: var(--bg); text-decoration: none; font-weight: 600; }
+a.cta:hover { filter: brightness(1.1); }
 </style>
 </head>
 <body>
@@ -180,6 +182,7 @@ h1 { font-size: 2rem; overflow-wrap: anywhere; }
 {{- if .LogoURL }}<img class="logo" src="{{.LogoURL}}" alt="">{{ end }}
 <h1>{{.BrandName}}</h1>
 {{- if .Caption }}<p class="caption">{{.Caption}}</p>{{ end }}
+<a class="cta" href="/ui/">Open the UX SPA</a>
 </main>
 </body>
 </html>`
@@ -206,6 +209,8 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 h1 { font-size: 2rem; overflow-wrap: anywhere; }
 .caption { color: var(--text-muted); margin-top: .75rem; }
 .logo { height: 48px; margin-bottom: 1rem; }
+a.cta { display: inline-block; margin-top: 1.5rem; padding: .7rem 1.25rem; border-radius: 6px; background: var(--highlight); color: var(--text); text-decoration: none; font-weight: 600; }
+a.cta:hover { filter: brightness(1.1); }
 </style>
 </head>
 <body>
@@ -213,6 +218,7 @@ h1 { font-size: 2rem; overflow-wrap: anywhere; }
 {{- if .LogoURL }}<img class="logo" src="{{.LogoURL}}" alt="">{{ end }}
 <h1>{{.BrandName}}</h1>
 {{- if .Caption }}<p class="caption">{{.Caption}}</p>{{ end }}
+<a class="cta" href="/ui/">Open the UX SPA</a>
 </main>
 </body>
 </html>`
@@ -486,7 +492,14 @@ func validHexColor(s string) error {
 // buildMux constructs the route table once at startup.
 func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", s.handleHome)
+	if s.proxy != nil {
+		// Proxy mode: every allowed path (not just "/") rides the same
+		// public-door/private-body chain into the internal terminus, so the
+		// UX SPA at /ui/ and its assets/config work on the *.cafe origin.
+		mux.HandleFunc("/", s.handleHome)
+	} else {
+		mux.HandleFunc("GET /{$}", s.handleHome)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)

@@ -57,7 +57,7 @@ func TestLockedPageShowsBranding(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"Acme", "Control plane for the mesh", lockedMarker} {
+	for _, want := range []string{"Acme", "Control plane for the mesh", lockedMarker, `href="/ui/"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("locked page missing %q", want)
 		}
@@ -107,8 +107,11 @@ func TestMeshClientWithoutRedirectGetsUnlockedPage(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), unlockedMarker) {
-		t.Errorf("expected unlocked page, got:\n%s", rec.Body.String())
+	body := rec.Body.String()
+	for _, want := range []string{unlockedMarker, `href="/ui/"`, "Open the UX SPA"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("unlocked page missing %q:\n%s", want, body)
+		}
 	}
 }
 
